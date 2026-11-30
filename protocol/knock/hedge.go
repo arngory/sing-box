@@ -397,7 +397,7 @@ func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bo
 		o.useCarrier(ctx, destination, from, carrier, generation, creditAnswer)
 		o.opened(ctx, carrier, v2, generation)
 	}
-	o.hedgeFlow(ctx, destination, from, generation, hook)
+	o.hedgeFlow(ctx, destination, from, generation, o.lastSent(destination), hook)
 	return hook
 }
 
@@ -408,7 +408,10 @@ func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bo
 // writes nothing (WireGuard before its first traffic) is not hedged. Its first answer credits the carrier whose packet
 // left last before the flow's last write (answerFor). The knocks keep the flow's ctx: the name for the ClientHello,
 // v2 after the fallback.
-func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, current Carrier, generation uint64, hook *answerHook) {
+//
+// knockedAt is when the knock the flow follows was sent (another flow's or dial's, on a cached knock): a hedge knock
+// sent after it, by any of them, before the flow's first write as well, serves the flow too.
+func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, current Carrier, generation uint64, knockedAt time.Time, hook *answerHook) {
 	hedges := o.unprovenHedges(current)
 	if len(hedges) == 0 {
 		return
@@ -422,6 +425,10 @@ func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, curre
 			return
 		}
 		base := time.Unix(0, hook.firstWrite.Load())
+		fresh := base
+		if !knockedAt.IsZero() && knockedAt.Before(base) {
+			fresh = knockedAt
+		}
 		for i, carrier := range hedges {
 			timer := time.NewTimer(time.Until(base.Add(time.Duration(i+1) * hedgeDelay)))
 			select {
@@ -445,7 +452,7 @@ func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, curre
 			knockCtx, cancel := context.WithTimeout(ctx, spa2TCPTimeout+time.Second)
 			stopKnock := context.AfterFunc(o.ctx, cancel)
 			o.knockOnce(knockCtx, destination, func(t *target, _ bool) bool {
-				return t.lastByCarrier[carrier].After(base)
+				return t.lastByCarrier[carrier].After(fresh)
 			}, carrier, func(ctx context.Context, destination M.Socksaddr) error {
 				return o.sendSPA2Over(ctx, destination, carrier)
 			}, false)

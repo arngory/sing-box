@@ -1222,3 +1222,34 @@ func TestKnockUDPFlowHedgeNamesTheNode(t *testing.T) {
 		t.Fatalf("the hedge's ClientHello names %q", name)
 	}
 }
+
+// Two flows 2 s apart where every carrier is cut: the second follows the first's knocks, and its hedges share the
+// first's, sent before its own first write; one ClientHello and one bare packet between them.
+func TestKnockUDPFlowHedgesShared(t *testing.T) {
+	node := newLossyNode(t)
+	destination := udpService(t, node, nil)
+	o := newBox(t, Options{SPAv2: node.options})
+	hooked(o, node, networkNamed("home"))
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Duration(i) * 2 * time.Second)
+			conn, err := o.ListenPacket(context.Background(), destination)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			firstAnswer(conn, destination, 5*time.Second)
+		}()
+	}
+	wg.Wait()
+	time.Sleep(50 * time.Millisecond)
+	udp, tls, tcp := node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP)
+	t.Logf("knocks udp %d tls %d tcp %d", udp, tls, tcp)
+	if udp != 1 || tls != 1 || tcp != 1 {
+		t.Fatalf("knocks udp %d tls %d tcp %d for two flows, want 1, 1, 1", udp, tls, tcp)
+	}
+}
