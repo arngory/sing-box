@@ -1,6 +1,7 @@
 package knock
 
 import (
+	"bytes"
 	"context"
 	stdtls "crypto/tls"
 	"errors"
@@ -698,8 +699,13 @@ func udpService(t *testing.T, node *lossyNode, mute *atomic.Bool) M.Socksaddr {
 }
 
 // untilAnswered writes to the flow every 100 ms until it answers.
+var untilAnsweredCalls atomic.Int64
+
 func untilAnswered(t *testing.T, conn net.PacketConn, destination M.Socksaddr, within time.Duration, node *lossyNode) {
 	t.Helper()
+	// this call's own payload: an echo of an earlier call's datagram, still in flight or queued on conn when that
+	// call returned, answers nothing asked here (it made a re-knock look answered before it was, CI flake)
+	payload := []byte(fmt.Sprintf("hello %d", untilAnsweredCalls.Add(1)))
 	answered := make(chan struct{}, 1)
 	stop := make(chan struct{})
 	defer close(stop)
@@ -707,7 +713,7 @@ func untilAnswered(t *testing.T, conn net.PacketConn, destination M.Socksaddr, w
 		buffer := make([]byte, 2048)
 		for {
 			conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-			if _, _, err := conn.ReadFrom(buffer); err == nil {
+			if n, _, err := conn.ReadFrom(buffer); err == nil && bytes.Equal(buffer[:n], payload) {
 				select {
 				case answered <- struct{}{}:
 				default:
@@ -722,7 +728,7 @@ func untilAnswered(t *testing.T, conn net.PacketConn, destination M.Socksaddr, w
 	}()
 	deadline := time.After(within)
 	for {
-		conn.WriteTo([]byte("hello"), destination.UDPAddr())
+		conn.WriteTo(payload, destination.UDPAddr())
 		select {
 		case <-answered:
 			return
