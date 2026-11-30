@@ -397,7 +397,7 @@ func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bo
 		o.useCarrier(ctx, destination, from, carrier, generation, creditAnswer)
 		o.opened(ctx, carrier, v2, generation)
 	}
-	o.hedgeFlow(ctx, destination, from, generation, o.lastSent(destination), hook)
+	o.hedgeFlow(ctx, destination, from, generation, o.knockedOver(destination, from), hook)
 	return hook
 }
 
@@ -409,8 +409,9 @@ func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bo
 // left last before the flow's last write (answerFor). The knocks keep the flow's ctx: the name for the ClientHello,
 // v2 after the fallback.
 //
-// knockedAt is when the knock the flow follows was sent (another flow's or dial's, on a cached knock): a hedge knock
-// sent after it, by any of them, before the flow's first write as well, serves the flow too.
+// knockedAt is when the knock the flow follows, over its carrier, ended (another flow's or dial's, on a cached
+// knock): a hedge knock after it, by any of them, before the flow's first write as well, serves the flow too.
+// Knocks at an address go one at a time, so the last knock over any carrier would serve only the last carrier.
 func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, current Carrier, generation uint64, knockedAt time.Time, hook *answerHook) {
 	hedges := o.unprovenHedges(current)
 	if len(hedges) == 0 {
@@ -551,6 +552,17 @@ func (o *Outbound) unprovenHedges(current Carrier) []Carrier {
 		}
 	}
 	return hedges
+}
+
+// knockedOver is when the last knock over carrier at destination on this network ended (zero: none on it).
+func (o *Outbound) knockedOver(destination M.Socksaddr, carrier Carrier) time.Time {
+	t := o.target(destination.AddrString())
+	t.access.Lock()
+	defer t.access.Unlock()
+	if t.generation != o.generation.Load() {
+		return time.Time{}
+	}
+	return t.lastByCarrier[carrier]
 }
 
 // lastSent is when the last knock at destination on this network was sent (zero: none).

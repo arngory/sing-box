@@ -1223,9 +1223,16 @@ func TestKnockUDPFlowHedgeNamesTheNode(t *testing.T) {
 	}
 }
 
-// Two flows 2 s apart where every carrier is cut: the second follows the first's knocks, and its hedges share the
-// first's, sent before its own first write; one ClientHello and one bare packet between them.
+// Two flows where every carrier is cut, the second 2 s after the first (between its hedges) or 3.5 s after it (past
+// its last): the second follows the first's knocks, and its hedges share the first's, sent before its own first
+// write; one knock over each carrier between them.
 func TestKnockUDPFlowHedgesShared(t *testing.T) {
+	for _, after := range []time.Duration{2 * time.Second, 3500 * time.Millisecond} {
+		t.Run(after.String(), func(t *testing.T) { udpFlowHedgesShared(t, after) })
+	}
+}
+
+func udpFlowHedgesShared(t *testing.T, after time.Duration) {
 	node := newLossyNode(t)
 	destination := udpService(t, node, nil)
 	o := newBox(t, Options{SPAv2: node.options})
@@ -1235,7 +1242,7 @@ func TestKnockUDPFlowHedgesShared(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			time.Sleep(time.Duration(i) * 2 * time.Second)
+			time.Sleep(time.Duration(i) * after)
 			conn, err := o.ListenPacket(context.Background(), destination)
 			if err != nil {
 				t.Error(err)
