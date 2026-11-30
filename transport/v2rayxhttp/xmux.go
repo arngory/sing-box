@@ -3,6 +3,7 @@ package v2rayxhttp
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -107,11 +108,18 @@ func (c *xmuxClient) takeRequest() {
 //
 // http2.Transport has no "is it dead" signal of its own — it silently redials
 // on the next request — so liveness is tracked by us: the transport is
-// considered closed once we tore it down. That is enough for the pool, whose
-// other three eviction rules (reuse, requests, age) do the real rotation work.
+// considered closed once we tore it down, or once every connection it dialed
+// has closed (neko: the transport's own idle timeout, http2IdleConnTimeout, a
+// server's GOAWAY, a dead peer the PING caught). The pool then evicts it on the
+// next lookup instead of handing a new stream to a transport whose connection
+// is gone — it would redial under the counters (requests, age) of the old one.
 type http2XmuxConn struct {
 	transport *http2.Transport
 	closed    atomic.Bool
+	// dialed is set once the transport dialed a connection; live counts those
+	// not closed yet (newHTTP2XmuxConn wraps each one in a trackedConn).
+	dialed atomic.Bool
+	live   atomic.Int32
 }
 
 func (c *http2XmuxConn) Close() {
@@ -122,7 +130,29 @@ func (c *http2XmuxConn) Close() {
 }
 
 func (c *http2XmuxConn) IsClosed() bool {
-	return c.closed.Load()
+	return c.closed.Load() || c.dialed.Load() && c.live.Load() <= 0
+}
+
+// track counts conn among the transport's live connections until it closes.
+func (c *http2XmuxConn) track(conn net.Conn) net.Conn {
+	c.live.Add(1)
+	c.dialed.Store(true)
+	return &trackedConn{Conn: conn, owner: c}
+}
+
+// trackedConn is a connection of an http2XmuxConn; Close takes it off the
+// owner's live count once, however many times it is called.
+type trackedConn struct {
+	net.Conn
+	owner  *http2XmuxConn
+	closed atomic.Bool
+}
+
+func (c *trackedConn) Close() error {
+	if !c.closed.Swap(true) {
+		c.owner.live.Add(-1)
+	}
+	return c.Conn.Close()
 }
 
 func (c *http2XmuxConn) roundTripper() http.RoundTripper {

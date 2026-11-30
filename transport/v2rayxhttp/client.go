@@ -185,12 +185,9 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		}
 		tlsDialer := tls.NewDialer(dialer, tlsConfig)
 		newConn = func() xmuxConn {
-			return &http2XmuxConn{transport: &http2.Transport{
-				ReadIdleTimeout: http2KeepAlivePeriod(xmuxConfig.keepAlivePeriod),
-				DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.STDConfig) (net.Conn, error) {
-					return tlsDialer.DialTLSContext(ctx, M.ParseSocksaddr(addr))
-				},
-			}}
+			return newHTTP2XmuxConn(xmuxConfig.keepAlivePeriod, false, func(ctx context.Context, addr string) (net.Conn, error) {
+				return tlsDialer.DialTLSContext(ctx, M.ParseSocksaddr(addr))
+			})
 		}
 	}
 	if logger != nil {
@@ -449,3 +446,30 @@ func http2KeepAlivePeriod(period time.Duration) time.Duration {
 
 // http2DefaultKeepAlivePeriod is Xray's ChromeH2KeepAlivePeriod.
 const http2DefaultKeepAlivePeriod = 45 * time.Second
+
+// http2IdleConnTimeout closes an HTTP/2 connection that carried no stream for this long: Xray's client
+// (ConnIdleTimeout 300 s, splithttp dialer.go), as http1IdleConnTimeout. neko: a node of form A closes an idle
+// connection with GOAWAY after 600 s (serverIdleTimeout, xhttp-a-v1 §9); were the two equal, its GOAWAY could catch
+// a stream-one stream the client had just opened on that connection. Variable, not const: tests shrink it.
+var http2IdleConnTimeout = 300 * time.Second
+
+// newHTTP2XmuxConn builds one pooled HTTP/2 connection. IdleConnTimeout is honoured by both http2.Transport
+// implementations: the legacy one (x/net transport.go) and the wrapper over net/http of Go 1.27
+// (transport_wrap.go: transportConfig.IdleConnTimeout, which net/http prefers to its own,
+// net/http/http2.go and internal/http2 newClientConn's idle timer). allowHTTP is for h2c in tests.
+func newHTTP2XmuxConn(keepAlivePeriod time.Duration, allowHTTP bool, dial func(ctx context.Context, addr string) (net.Conn, error)) *http2XmuxConn {
+	conn := &http2XmuxConn{}
+	conn.transport = &http2.Transport{
+		AllowHTTP:       allowHTTP,
+		IdleConnTimeout: http2IdleConnTimeout,
+		ReadIdleTimeout: http2KeepAlivePeriod(keepAlivePeriod),
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.STDConfig) (net.Conn, error) {
+			netConn, err := dial(ctx, addr)
+			if err != nil {
+				return nil, err
+			}
+			return conn.track(netConn), nil
+		},
+	}
+	return conn
+}
