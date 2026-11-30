@@ -115,7 +115,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			return nil, E.Cause(err, "parse encryption")
 		}
 		outbound.encryption = &encryption.ClientInstance{}
-		outbound.encryptionUnderAuthenticatedTLS = tlsAuthenticatesStream(options.TLS)
+		outbound.encryptionUnderAuthenticatedTLS = tlsAuthenticatesStream(options.TLS, common.PtrValueOrDefault(options.Transport).Type)
 		err = outbound.encryption.Init(encryptionConfig.keys, encryptionConfig.xorMode, encryptionConfig.seconds, encryptionConfig.padding)
 		if err != nil {
 			return nil, E.Cause(err, "initialize encryption")

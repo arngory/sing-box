@@ -47,11 +47,7 @@ func (h *vlessDialer) wrapEncryption(ctx context.Context, conn net.Conn) (net.Co
 		}
 	}
 	finish := guardHandshake(ctx, conn)
-	var replaySafe func([]byte) bool // nil: all of it, the refusal is authenticated
-	if !h.encryptionUnderAuthenticatedTLS {
-		replaySafe = vlessFirstFlightIsTLSHandshake
-	}
-	encryptedConn, err := h.encryption.HandshakeRedial(conn, h.redialFunc(ctx), replaySafe)
+	encryptedConn, err := h.encryption.HandshakeRedial(conn, h.redialFunc(ctx), h.replayPolicy())
 	if !finish() {
 		// The guard won the race and owns the conn: it closed it, which is what
 		// unblocked the handshake. Whatever Handshake returned rides on a dead
@@ -78,19 +74,33 @@ func (h *vlessDialer) redialFunc(ctx context.Context) func() (net.Conn, error) {
 	}
 }
 
+// replayPolicy is what a 0-RTT conn may send again after a refused ticket (encryption/lx_redial.go): nil, all of
+// it, when the stream beneath authenticates the refusal; else only a first flight a replay cannot harm.
+func (h *vlessDialer) replayPolicy() func([]byte) bool {
+	if h.encryptionUnderAuthenticatedTLS {
+		return nil
+	}
+	return vlessFirstFlightIsTLSHandshake
+}
+
 // tlsAuthenticatesStream reports whether nothing on the path can write into the stream beneath the
-// encryption layer: REALITY, or TLS that verifies the server (neko: a refused 0-RTT ticket is replayed in full only
-// then, encryption/lx_redial.go). TLS with insecure verifies nothing: a man in the middle could forge the refusal.
-func tlsAuthenticatesStream(options *option.OutboundTLSOptions) bool {
+// encryption layer (neko: a refused 0-RTT ticket is replayed in full only then, encryption/lx_redial.go):
+// REALITY, which ends at the node; or, without a v2ray transport (transport ""), TLS that verifies the server.
+// TLS with insecure verifies nothing: a man in the middle could forge the refusal. TLS under a v2ray transport
+// (XHTTP, WebSocket, gRPC, HTTPUpgrade) often ends at a CDN or a reverse proxy, which could write the noise itself.
+func tlsAuthenticatesStream(options *option.OutboundTLSOptions, transport string) bool {
 	if options == nil || !options.Enabled {
 		return false
 	}
-	return options.Reality != nil && options.Reality.Enabled || !options.Insecure
+	if options.Reality != nil && options.Reality.Enabled {
+		return true
+	}
+	return transport == "" && !options.Insecure
 }
 
 // vlessFirstFlightIsTLSHandshake reports whether what a VLESS client wrote before a refusal may go again on a new
-// connection over a transport that does not authenticate the refusal: a TCP request whose payload is exactly one
-// TLS ClientHello and nothing else. A ClientHello sent again is a new handshake; anything after it is not
+// connection over a transport that does not authenticate the refusal: a TCP request with no payload yet, or whose
+// payload is exactly one TLS ClientHello and nothing else. A ClientHello sent again is a new handshake; anything after it is not
 // (TLS 1.3 early data, a ChangeCipherSpec, application data), and neither is a ClientHello offering early data
 // (extension early_data, 42): its 0-RTT data would come with it. The header: version, UUID, addons, command,
 // port, address (sing-vmess vless protocol.go: port then address, 0x01 IPv4, 0x02 domain, 0x03 IPv6). UDP, mux
@@ -121,6 +131,11 @@ func vlessFirstFlightIsTLSHandshake(b []byte) bool {
 	}
 	if len(b) < i {
 		return false
+	}
+	if len(b) == i {
+		// the header alone (the server speaks first: SMTP, SSH, MySQL): sent again, it opens one more TCP
+		// connection to the destination, nothing else
+		return true
 	}
 	return isOnlyClientHello(b[i:])
 }

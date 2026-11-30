@@ -72,7 +72,8 @@ func TestVLESSFirstFlightIsTLSHandshake(t *testing.T) {
 		{"garbage behind 0x16 0x03", tcp("example.com:443", ""), []byte{0x16, 0x03, 0x01, 'P', 'O', 'S', 'T'}, false},
 		{"HTTP POST", tcp("example.com:80", ""), []byte("POST / HTTP/1.1\r\n"), false},
 		{"UDP", vless.Request{UUID: user, Command: vmess.CommandUDP, Destination: M.ParseSocksaddr("1.1.1.1:53")}, nil, false},
-		{"TCP, no payload yet", tcp("example.com:443", ""), nil, false},
+		{"TCP, no payload yet (the server speaks first)", tcp("example.com:25", ""), nil, true},
+		{"mux, no payload", vless.Request{UUID: user, Command: vmess.CommandMux}, nil, false},
 	} {
 		var b bytes.Buffer
 		if err := vless.WriteRequest(&b, c.request, c.payload); err != nil {
@@ -87,23 +88,47 @@ func TestVLESSFirstFlightIsTLSHandshake(t *testing.T) {
 	}
 }
 
-// TestTLSAuthenticatesStream: REALITY and verified TLS authenticate what the encryption layer reads; TLS with
-// insecure, no TLS, TLS turned off do not.
+// TestTLSAuthenticatesStream: REALITY authenticates what the encryption layer reads, under a v2ray transport too;
+// verified TLS only without one (under XHTTP, WebSocket, gRPC, HTTPUpgrade it may end at a CDN); TLS with
+// insecure, no TLS, TLS turned off never.
 func TestTLSAuthenticatesStream(t *testing.T) {
+	reality := &option.OutboundTLSOptions{Enabled: true, Reality: &option.OutboundRealityOptions{Enabled: true}}
+	verified := &option.OutboundTLSOptions{Enabled: true}
 	for _, c := range []struct {
-		name    string
-		options *option.OutboundTLSOptions
-		want    bool
+		name      string
+		options   *option.OutboundTLSOptions
+		transport string
+		want      bool
 	}{
-		{"none", nil, false},
-		{"disabled", &option.OutboundTLSOptions{}, false},
-		{"TLS", &option.OutboundTLSOptions{Enabled: true}, true},
-		{"TLS insecure", &option.OutboundTLSOptions{Enabled: true, Insecure: true}, false},
-		{"REALITY", &option.OutboundTLSOptions{Enabled: true, Reality: &option.OutboundRealityOptions{Enabled: true}}, true},
+		{"none", nil, "", false},
+		{"disabled", &option.OutboundTLSOptions{}, "", false},
+		{"TLS", verified, "", true},
+		{"TLS insecure", &option.OutboundTLSOptions{Enabled: true, Insecure: true}, "", false},
+		{"REALITY", reality, "", true},
+		{"XHTTP over TLS", verified, "xhttp", false},
+		{"WebSocket over TLS", verified, "ws", false},
+		{"gRPC over TLS", verified, "grpc", false},
+		{"HTTPUpgrade over TLS", verified, "httpupgrade", false},
+		{"XHTTP over REALITY", reality, "xhttp", true},
 	} {
-		if got := tlsAuthenticatesStream(c.options); got != c.want {
+		if got := tlsAuthenticatesStream(c.options, c.transport); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// TestReplayPolicyUnderTransport: under XHTTP over TLS (not REALITY) a refused 0-RTT ticket replays a first flight
+// that is not a ClientHello nowhere; under XHTTP over REALITY all of it goes again.
+func TestReplayPolicyUnderTransport(t *testing.T) {
+	var post bytes.Buffer
+	vless.WriteRequest(&post, vless.Request{UUID: [16]byte{1}, Command: vmess.CommandTCP, Destination: M.ParseSocksaddr("example.com:80")}, []byte("POST /pay HTTP/1.1\r\n\r\n"))
+	overTLS := &vlessDialer{encryptionUnderAuthenticatedTLS: tlsAuthenticatesStream(&option.OutboundTLSOptions{Enabled: true}, "xhttp")}
+	if policy := overTLS.replayPolicy(); policy == nil || policy(post.Bytes()) {
+		t.Fatal("XHTTP over TLS: a POST would be sent again after an unauthenticated refusal")
+	}
+	overREALITY := &vlessDialer{encryptionUnderAuthenticatedTLS: tlsAuthenticatesStream(&option.OutboundTLSOptions{Enabled: true, Reality: &option.OutboundRealityOptions{Enabled: true}}, "xhttp")}
+	if overREALITY.replayPolicy() != nil {
+		t.Fatal("XHTTP over REALITY: the replay is limited, the refusal is authenticated there")
 	}
 }
 
