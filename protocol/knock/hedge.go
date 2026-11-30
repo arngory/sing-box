@@ -354,6 +354,7 @@ type answerHook struct {
 	packetAddr   net.Addr
 	send         func(p []byte, addr net.Addr)
 	replayed     atomic.Int32
+	replayAt     atomic.Int64
 }
 
 // wrote: the flow sent p (to addr), which the node may answer.
@@ -391,7 +392,9 @@ func (h *answerHook) replay(carrier Carrier, credit bool) bool {
 	if packet == nil {
 		return false
 	}
+	now := time.Now().UnixNano()
 	if credit {
+		h.replayAt.Store(now)
 		h.replayed.Store(int32(carrier))
 	} else {
 		h.replayed.Store(-1)
@@ -443,7 +446,15 @@ func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bo
 		var carrier Carrier
 		ok := false
 		if replayed := hook.replayed.Load(); replayed >= 0 {
+			// a stealthier hedge whose packet left a settle before the replay may have opened the access, its own
+			// replay or the answer to it lost: it is credited (wrong, it is moved on by the next core's hedge
+			// within seconds; a wrong bare TCP would be kept a day)
 			carrier, ok = Carrier(replayed), true
+			replayAt := time.Unix(0, hook.replayAt.Load()).Add(-minSettle)
+			if earlier, found := o.earliestSettled(destination, since, replayAt, generation, from); found &&
+				slices.Index(o.carriers, earlier) < slices.Index(o.carriers, carrier) {
+				carrier = earlier
+			}
 		}
 		if !ok && hook.hedged.Load() {
 			carrier, ok = o.earliestSettled(destination, since, at.Add(-minSettle), generation, from)
@@ -520,6 +531,11 @@ func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, curre
 			}, false)
 			stopKnock()
 			cancel()
+			select {
+			case <-hook.stop:
+				return
+			default:
+			}
 			if err == nil && generation == o.generation.Load() &&
 				hook.replay(carrier, o.wroteSince(destination, carrier, fresh, generation)) {
 				o.logger.DebugContext(ctx, "the flow's last datagram once more after the knock over ", carrier)
