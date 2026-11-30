@@ -397,7 +397,14 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			return bufio.NewBindPacketConn(packetConn, destination), nil
 		}
 		h.logger.InfoContext(ctx, "outbound UoT packet connection to ", destination)
-		return h.uotClient.DialContext(ctx, network, destination)
+		conn, err := h.uotPacketConn(ctx, true, destination)
+		if err != nil {
+			return nil, err
+		}
+		if h.uotClient.Version == uot.LegacyVersion {
+			return bufio.NewBindPacketConn(conn, destination), nil
+		}
+		return conn, nil
 	default:
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
@@ -411,7 +418,24 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		return packetConn, nil
 	}
 	h.logger.InfoContext(ctx, "outbound UoT packet connection to ", destination)
-	return h.uotClient.ListenPacket(ctx, destination)
+	return h.uotPacketConn(ctx, false, destination)
+}
+
+// uotPacketConn is uot.Client's socket over naive streams that it reopens after the node ended one (neko,
+// uot_neko.go): each stream read through a buffer (naiveDialer).
+func (h *Outbound) uotPacketConn(ctx context.Context, isConnect bool, destination M.Socksaddr) (*reopeningUoTConn, error) {
+	return newReopeningUoTConn(ctx, h.logger, destination, func() (*uot.Conn, error) {
+		streamConn, err := h.uotClient.Dialer.DialContext(ctx, N.NetworkTCP, uot.RequestDestination(h.uotClient.Version))
+		if err != nil {
+			return nil, err
+		}
+		conn, err := h.uotClient.DialEarlyConn(streamConn, isConnect, destination)
+		if err != nil {
+			streamConn.Close()
+			return nil, err
+		}
+		return conn, nil
+	})
 }
 
 // datagramPacketConn opens the socket as HTTP/3 datagrams when this network allows them, nil for UoT: a socket that
@@ -491,8 +515,14 @@ type naiveDialer struct {
 	*cronet.NaiveClient
 }
 
+// DialContext opens the stream UoT goes over (uot.Client's Dialer), read through a buffer: a read of cronet's stream
+// is a trip to Chromium's network thread, and uot.Conn reads a packet in several small ones (neko, uot_neko.go).
 func (d *naiveDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	return d.NaiveClient.DialEarly(ctx, destination)
+	conn, err := d.NaiveClient.DialEarly(ctx, destination)
+	if err != nil {
+		return nil, err
+	}
+	return newBufferedStreamConn(conn), nil
 }
 
 // libraryAnchors are the intermediates the library's own store has as trust anchors, each with its root's key: the
