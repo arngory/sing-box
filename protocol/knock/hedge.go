@@ -8,6 +8,7 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -339,23 +340,34 @@ func (o *Outbound) knockedV2(ctx context.Context, destination M.Socksaddr) bool 
 type answerHook struct {
 	done atomic.Bool
 	fn   func()
+	// closed on the first answer or when the flow closes: the flow's hedges stop (hedgeFlow)
+	stop     chan struct{}
+	stopOnce sync.Once
 }
 
 func (h *answerHook) answered() {
 	if h != nil && !h.done.Load() && h.done.CompareAndSwap(false, true) {
+		h.close()
 		h.fn()
 	}
 }
 
+// close: the flow closed.
+func (h *answerHook) close() {
+	if h != nil {
+		h.stopOnce.Do(func() { close(h.stop) })
+	}
+}
+
 // answerFor: on the first answer of a UDP flow to destination, the carrier of the last packet that left for it before
-// the answer opened the node.
+// the answer opened the node. Called right after the flow's knock, it also hedges the flow (hedgeFlow).
 func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bool) *answerHook {
 	if o.spa2 == nil {
 		return nil
 	}
 	ctx = context.WithoutCancel(ctx)
 	from, generation := o.carrier(), o.generation.Load()
-	return &answerHook{fn: func() {
+	hook := &answerHook{stop: make(chan struct{}), fn: func() {
 		carrier, ok := o.lastWritten(destination, time.Now(), generation)
 		if !ok {
 			carrier = from
@@ -363,6 +375,55 @@ func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bo
 		o.useCarrier(ctx, destination, from, carrier, generation, creditAnswer)
 		o.opened(ctx, carrier, v2, generation)
 	}}
+	o.hedgeFlow(ctx, destination, from, generation, hook)
+	return hook
+}
+
+// hedgeFlow: a UDP flow (Hysteria 2, naive over HTTP/3, WireGuard) has no dial that fails, only answers that do not
+// come. While no connection got through on this network, a flow that has had no answer hedgeDelay after the knock it
+// follows knocks over the next carrier, and so on, each carrier once, as a TCP dial's hedges (dialHedged), shared
+// with the parallel flows and dials; the flow goes on, and its next packet passes once the access is open. Its first
+// answer credits the carrier whose packet left last before it (answerFor).
+func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, current Carrier, generation uint64, hook *answerHook) {
+	hedges := o.unprovenHedges(current)
+	if len(hedges) == 0 {
+		return
+	}
+	attempt := time.Now()
+	base := o.lastSent(destination)
+	if base.IsZero() || attempt.Sub(base) > hedgeDelay {
+		base = attempt
+	}
+	go func() {
+		for i, carrier := range hedges {
+			timer := time.NewTimer(time.Until(base.Add(time.Duration(i+1) * hedgeDelay)))
+			select {
+			case <-timer.C:
+			case <-hook.stop:
+				timer.Stop()
+				return
+			case <-o.ctx.Done():
+				timer.Stop()
+				return
+			}
+			o.sessionAccess.Lock()
+			s := o.sessionLocked()
+			proven := s.proven || s.generation != generation
+			o.sessionAccess.Unlock()
+			if proven {
+				// another flow or a dial got through, or the network changed
+				return
+			}
+			o.logger.DebugContext(ctx, "no answer ", hedgeDelay, " after the knock, knocking over ", carrier, " beside the flow")
+			knockCtx, cancel := context.WithTimeout(o.ctx, spa2TCPTimeout+time.Second)
+			o.knockOnce(knockCtx, destination, func(t *target, _ bool) bool {
+				return t.lastByCarrier[carrier].After(base)
+			}, carrier, func(ctx context.Context, destination M.Socksaddr) error {
+				return o.sendSPA2Over(ctx, destination, carrier)
+			}, false)
+			cancel()
+		}
+	}()
 }
 
 // wrote: a packet over carrier left for destination (sendSPA2Packet).
@@ -430,7 +491,15 @@ func (o *Outbound) silenceCarrier(destination M.Socksaddr) (carrier Carrier, rot
 // hedgeCarriers: the carriers a TCP dial after a knock over current may knock over beside it, in their order, while
 // no dial got through on this network. A UDP dial connects at once and is not hedged.
 func (o *Outbound) hedgeCarriers(network string, current Carrier) []Carrier {
-	if o.spa2 == nil || N.NetworkName(network) != N.NetworkTCP || len(o.carriers) < 2 {
+	if N.NetworkName(network) != N.NetworkTCP {
+		return nil
+	}
+	return o.unprovenHedges(current)
+}
+
+// unprovenHedges: the carriers but current, in their order, while no connection got through on this network (SPA v2).
+func (o *Outbound) unprovenHedges(current Carrier) []Carrier {
+	if o.spa2 == nil || len(o.carriers) < 2 {
 		return nil
 	}
 	o.sessionAccess.Lock()

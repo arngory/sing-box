@@ -632,6 +632,7 @@ func (c *trackedConn) Read(p []byte) (int, error) {
 
 func (c *trackedConn) Close() error {
 	c.once.Do(c.done)
+	c.answer.close()
 	return c.Conn.Close()
 }
 
@@ -654,6 +655,7 @@ func (c *trackedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 
 func (c *trackedPacketConn) Close() error {
 	c.once.Do(c.done)
+	c.answer.close()
 	return c.PacketConn.Close()
 }
 

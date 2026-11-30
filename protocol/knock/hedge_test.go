@@ -998,3 +998,132 @@ func TestKnockUnsavedCarrierStaysUnsaved(t *testing.T) {
 		t.Fatal("the carrier a fallback found is not kept")
 	}
 }
+
+// firstAnswer writes to the flow every 100 ms until it answers, and reports how long that took (false: not within).
+func firstAnswer(conn net.PacketConn, destination M.Socksaddr, within time.Duration) (time.Duration, bool) {
+	started := time.Now()
+	buffer := make([]byte, 2048)
+	for time.Since(started) < within {
+		conn.WriteTo([]byte("hello"), destination.UDPAddr())
+		conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		if _, _, err := conn.ReadFrom(buffer); err == nil {
+			return time.Since(started), true
+		}
+	}
+	return time.Since(started), false
+}
+
+// A UDP flow where the UDP knock is lost (Hysteria 2 on a network that cuts it): a knock over the ClientHello 1.5 s
+// after it, beside the flow, which answers then; 15 s before, at the silence's re-knock. The carrier is kept.
+func TestKnockHedgeUDPFlow(t *testing.T) {
+	node := newLossyNode(t, CarrierTLS, CarrierTCP)
+	destination := udpService(t, node, nil)
+	o, _ := newCachedBox(t, Options{SPAv2: node.options, Silence: badoption.Duration(15 * time.Second)},
+		filepath.Join(t.TempDir(), "cache.db"))
+	log := hooked(o, node, networkNamed("home"))
+	conn, err := o.ListenPacket(context.Background(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	took, ok := firstAnswer(conn, destination, 10*time.Second)
+	time.Sleep(50 * time.Millisecond)
+	t.Logf("first answer after %v; knocks udp %d tls %d tcp %d", took.Round(10*time.Millisecond),
+		node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP))
+	if !ok || took > 2500*time.Millisecond {
+		t.Fatalf("first answer after %v (answered %v)", took, ok)
+	}
+	if node.count(CarrierUDP) != 1 || node.count(CarrierTLS) != 1 || node.count(CarrierTCP) != 0 {
+		t.Fatalf("knocks udp %d tls %d tcp %d", node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP))
+	}
+	if o.carrier() != CarrierTLS {
+		t.Fatalf("carrier %v", o.carrier())
+	}
+	if c, _, loaded := o.memory().LoadKnockCarrier(o.memoryKey()); !loaded || Carrier(c) != CarrierTLS {
+		t.Fatal("the carrier is not kept")
+	}
+	if opened := log.matching("opened over"); len(opened) != 1 || !strings.Contains(opened[0], "opened over tls, attempt 2, ") {
+		t.Fatalf("the log of the first opening: %q", opened)
+	}
+}
+
+// On a network where the node opened, a flow that has no answer soon is not hedged (a slow node, a lossy network).
+func TestKnockNoUDPFlowHedgeWhenProven(t *testing.T) {
+	node := newLossyNode(t, CarrierUDP, CarrierTLS)
+	destination := udpService(t, node, nil)
+	o := newBox(t, Options{SPAv2: node.options})
+	hooked(o, node, networkNamed("home"))
+	conn, err := o.ListenPacket(context.Background(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := firstAnswer(conn, destination, 3*time.Second); !ok {
+		t.Fatal("no answer over UDP")
+	}
+	conn.Close()
+	node.arrives[CarrierUDP].Store(false)
+	time.Sleep(time.Second)
+	node.reset()
+	o.forget(context.Background(), destination)
+	conn, err = o.ListenPacket(context.Background(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, ok := firstAnswer(conn, destination, 3500*time.Millisecond); ok {
+		t.Fatal("an answer with the UDP knock lost")
+	}
+	if node.count(CarrierTLS) != 0 {
+		t.Fatalf("%d ClientHellos beside a flow on a proven network", node.count(CarrierTLS))
+	}
+}
+
+// 20 UDP flows at once where the UDP knock is lost: one knock over UDP, one over the ClientHello beside them, shared;
+// all answer within 2.5 s.
+func TestKnockHedgeUDPFlowsParallel(t *testing.T) {
+	node := newLossyNode(t, CarrierTLS, CarrierTCP)
+	destination := udpService(t, node, nil)
+	o := newBox(t, Options{SPAv2: node.options})
+	hooked(o, node, networkNamed("home"))
+	var wg sync.WaitGroup
+	var slowest atomic.Int64
+	var failed atomic.Int32
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			started := time.Now()
+			conn, err := o.ListenPacket(context.Background(), destination)
+			if err != nil {
+				failed.Add(1)
+				return
+			}
+			defer conn.Close()
+			if _, ok := firstAnswer(conn, destination, 10*time.Second); !ok {
+				failed.Add(1)
+				return
+			}
+			elapsed := int64(time.Since(started))
+			for {
+				old := slowest.Load()
+				if elapsed <= old || slowest.CompareAndSwap(old, elapsed) {
+					break
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	time.Sleep(50 * time.Millisecond)
+	udp, tls, tcp := node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP)
+	t.Logf("20 flows: the slowest %v, knocks udp %d tls %d tcp %d", time.Duration(slowest.Load()).Round(10*time.Millisecond),
+		udp, tls, tcp)
+	if failed.Load() != 0 {
+		t.Fatalf("%d of 20 flows got no answer", failed.Load())
+	}
+	if time.Duration(slowest.Load()) > 2500*time.Millisecond {
+		t.Errorf("the slowest flow answered after %v", time.Duration(slowest.Load()))
+	}
+	if udp != 1 || tls > 1 || tcp > 1 {
+		t.Errorf("knocks udp %d tls %d tcp %d: one knock, and at most one more per carrier, for 20 flows", udp, tls, tcp)
+	}
+}
