@@ -10,6 +10,7 @@ import (
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 // SPA v3 (raycontrol docs/spec/spa-v3.md), neko: the address a knock goes to is under the tag (dst), and the node
@@ -210,18 +211,26 @@ func (o *Outbound) markV2(destination M.Socksaddr, hold time.Duration) {
 // opens, the address keeps it for a while (spa3V2Hold, shorter when v3 only ran out of time), then v3 again.
 func (o *Outbound) dialSPA2(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	if !o.spaDst(ctx, destination).IsValid() || !o.signed(destination.Addr) {
-		return o.dialSPA2Once(ctx, network, destination)
+		v2 := o.knockedV2(ctx, destination)
+		conn, carrier, err := o.dialSPA2Once(ctx, network, destination)
+		if err == nil && N.NetworkName(network) != N.NetworkUDP {
+			o.opened(ctx, carrier, v2)
+		}
+		return conn, err
 	}
 	// one attempt of two halves: a failed v3 half is not a failed round of its own (v2 goes on from it)
 	v3ctx, cancel := withRoundGoesOn(ctx), context.CancelFunc(func() {})
 	if deadline, ok := ctx.Deadline(); ok {
 		v3ctx, cancel = context.WithTimeoutCause(v3ctx, time.Until(deadline)/2, errOwnTimeout)
 	}
-	conn, err := o.dialSPA2Once(v3ctx, network, destination)
+	conn, carrier, err := o.dialSPA2Once(v3ctx, network, destination)
 	outOfTime := v3ctx.Err() != nil
 	cancel()
 	if err == nil {
 		o.v3Alone(destination)
+		if N.NetworkName(network) != N.NetworkUDP {
+			o.opened(ctx, carrier, false)
+		}
 		return conn, nil
 	}
 	if ctx.Err() != nil {
@@ -231,9 +240,12 @@ func (o *Outbound) dialSPA2(ctx context.Context, network string, destination M.S
 	}
 	o.logger.InfoContext(ctx, "SPA v3 did not open ", destination.AddrString(), ", v2 once more (a node before raycontrol v0.35.0?): ", err)
 	// the dial's own v2 (withSPAv2); the mark, for the dials meanwhile and after, only once v2 has opened
-	conn, v2err := o.dialSPA2Once(withSPAv2(ctx), network, destination)
+	conn, carrier, v2err := o.dialSPA2Once(withSPAv2(ctx), network, destination)
 	if v2err != nil {
 		return nil, err
+	}
+	if N.NetworkName(network) != N.NetworkUDP {
+		o.opened(ctx, carrier, true)
 	}
 	hold := spa3V2Hold
 	if outOfTime {

@@ -9,6 +9,8 @@
 // A knock is repeated when the session breaks: after a default network change
 // (new client address), when a dial fails on a cached knock, and once per
 // silence episode when a connection gets no reply for `silence` after sending.
+// SPA v2 knocks over the next carrier beside a dial that has not connected soon
+// after the knock, and keeps the carrier that opened the node (hedge.go).
 package knock
 
 import (
@@ -114,8 +116,13 @@ type target struct {
 	lastKnock time.Time
 	// the last knock over each SPA v2 carrier (reknock)
 	lastByCarrier [3]time.Time
-	generation    uint64
-	inflight      chan struct{}
+	// when the last knock was sent (lastKnock is when it ended, the settle after it included), its carrier and
+	// network (hedge.go)
+	lastSent       time.Time
+	lastCarrier    Carrier
+	sentGeneration uint64
+	generation     uint64
+	inflight       chan struct{}
 	// SPA v2: the access is renewed while the host is in use
 	lastUse time.Time
 	active  int
@@ -240,12 +247,13 @@ type Outbound struct {
 	logger         logger.ContextLogger
 	dialer         N.Dialer
 	hasDetour      bool
+	detour         string
 	domainResolver *option.DomainResolveOptions
 	steps          []step
 	spa2           *spa2Params
 	udpPorts       map[uint16]*portSchedule
-	// the SPA v2 carrier that opened the node on this network (spa-v2.md §10); the first of carriers again on a
-	// network change
+	// the SPA v2 carrier that opened the node on this network (spa-v2.md §10); on a network change and in a new
+	// core the first of carriers again, or the one the cache file keeps for the network (hedge.go)
 	spa2Carrier atomic.Int32
 	carriers    []Carrier
 	interval    time.Duration
@@ -261,6 +269,9 @@ type Outbound struct {
 	rounds *roundBook
 	// TCP connections to a node still waiting for its first bytes (handshakes.go)
 	handshakes handshakeGate
+	// SPA v2: the state of the network in use, what the memory of carriers gave for it (hedge.go)
+	sessionAccess sync.Mutex
+	session       netSession
 
 	// the only hosts knocked at (Options.Hosts); nil: all
 	hosts *knockHosts
@@ -271,6 +282,8 @@ type Outbound struct {
 	signedAddrs *nodeAddresses
 	// tests: the dial after the knock (a node that drops the SYN until the right knock)
 	testDialPeer func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error)
+	// tests: the network in use (hedge.go)
+	testNetwork func() string
 }
 
 // knockHosts: Options.Hosts, names in lower case and addresses, with what the names resolved to
@@ -462,6 +475,7 @@ func New(ctx context.Context, router adapter.Router, logger log.ContextLogger, t
 		logger:         logger,
 		dialer:         outboundDialer,
 		hasDetour:      options.Detour != "",
+		detour:         options.Detour,
 		domainResolver: options.DomainResolver,
 		steps:          steps,
 		spa2:           spa2,
@@ -621,7 +635,8 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		return nil, err
 	}
 	if o.spa2 != nil {
-		packetConn = o.trackPacketConn(packetConn, destination)
+		// the flow's first answer shows which carrier opened the node (hedge.go)
+		packetConn = o.trackPacketConn(packetConn, destination, o.answerFor(ctx, destination, o.knockedV2(ctx, destination)))
 	}
 	if o.silence <= 0 {
 		return packetConn, nil
@@ -633,10 +648,11 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 // only opened the port for the old client address, so every knock is stale.
 // It must not block: sing-box calls it from ResetNetwork.
 func (o *Outbound) InterfaceUpdated(ctx context.Context) {
+	// a new network: the first carrier again, or the one the memory keeps for it (hedge.go), which the first knock
+	// of the new generation looks up; set before the generation turns, so that it never undoes that
+	o.spa2Carrier.Store(int32(o.carriers[0]))
 	o.generation.Add(1)
 	o.rounds.newNetwork()
-	// a new network: the first carrier again
-	o.spa2Carrier.Store(int32(o.carriers[0]))
 	if o.spa2 != nil {
 		// SPA v2: hosts in use get a packet from the new address at once
 		go o.renewInUse()
@@ -777,11 +793,24 @@ func (o *Outbound) cached(destination M.Socksaddr) bool {
 // A round's first knock (not forced) waits the pause after failed rounds (roundBook); the knocks within a round (a
 // forced one after a cached knock failed, the reknocks over the carriers), renewals and the watchdog's do not.
 func (o *Outbound) knock(ctx context.Context, destination M.Socksaddr, force bool) (bool, error) {
+	// the carrier the memory keeps for this network, before the first knock on it (hedge.go)
+	o.recall()
+	return o.knockOver(ctx, destination, force, o.carrier())
+}
+
+// knockOver is knock over the given SPA v2 carrier (the sequence for port knocking and SPA v1).
+func (o *Outbound) knockOver(ctx context.Context, destination M.Socksaddr, force bool, carrier Carrier) (bool, error) {
+	send := o.sendSequence
+	if o.spa2 != nil {
+		send = func(ctx context.Context, destination M.Socksaddr) error {
+			return o.sendSPA2Over(ctx, destination, carrier)
+		}
+	}
 	return o.knockOnce(ctx, destination, func(t *target, waited bool) bool {
 		since := time.Since(t.lastKnock)
 		// after waiting for a knock in flight: re-check, it may have failed or become stale
 		return since < o.ttl && (!force || waited) || since < minReknockGap
-	}, o.carrier(), o.sendSequence, !force)
+	}, carrier, send, !force)
 }
 
 // carrier is the SPA v2 carrier in use on this network (UDP for SPA v1 and port knocking).
@@ -827,7 +856,13 @@ func (o *Outbound) knockOnce(ctx context.Context, destination M.Socksaddr, fresh
 			}
 			done := make(chan struct{})
 			t.inflight = done
+			// an answer may come before the send returns (the settle after the packet)
+			sent := time.Now()
+			t.lastSent, t.lastCarrier, t.sentGeneration = sent, carrier, generation
 			t.access.Unlock()
+			if o.spa2 != nil {
+				o.countKnock(sent)
+			}
 			err := send(ctx, destination)
 			t.access.Lock()
 			t.inflight = nil
@@ -942,19 +977,28 @@ type watchdog struct {
 	pending     atomic.Bool
 	knocked     atomic.Bool
 	closed      atomic.Bool
+	// SPA v2: the carrier of the re-knock under way (-1: none), and the one in use then (hedge.go)
+	carrier, from atomic.Int32
 }
 
 func (o *Outbound) newWatchdog(destination M.Socksaddr) *watchdog {
 	// neko: no read yet. The time of creation stood here, and where the clock is coarse (Windows) a write right
 	// after the dial (WireGuard's handshake) fell in the same tick: it looked answered, and the first silence of the
 	// session was never knocked for
-	return &watchdog{outbound: o, destination: destination}
+	w := &watchdog{outbound: o, destination: destination}
+	w.carrier.Store(-1)
+	return w
 }
 
 func (w *watchdog) onRead() {
 	w.lastRead.Store(time.Now().UnixNano())
 	if w.knocked.CompareAndSwap(true, false) {
-		w.outbound.logger.Info("server ", w.destination.AddrString(), " answers again after re-knock")
+		o := w.outbound
+		o.logger.Info("server ", w.destination.AddrString(), " answers again after re-knock")
+		// SPA v2: the re-knock's carrier opened it, and is used on this network from now on
+		if carrier := w.carrier.Swap(-1); carrier >= 0 {
+			o.useCarrier(o.ctx, w.destination, Carrier(w.from.Load()), Carrier(carrier))
+		}
 	}
 }
 
@@ -978,13 +1022,23 @@ func (w *watchdog) onWrite(p []byte) {
 		o := w.outbound
 		ctx, cancel := context.WithTimeout(o.ctx, o.interval*time.Duration(len(o.steps)+2)+5*time.Second)
 		defer cancel()
-		knocked, err := o.knock(ctx, w.destination, true)
+		// SPA v2: over the carrier after the last one (hedge.go), whose access did not come back
+		o.recall()
+		from, carrier := o.carrier(), o.silenceCarrier(w.destination)
+		w.from.Store(int32(from))
+		w.carrier.Store(int32(carrier))
+		knocked, err := o.knockOver(ctx, w.destination, true, carrier)
 		if err != nil || !knocked {
 			// nothing sent (another session knocked just now): stay armed
+			w.carrier.Store(-1)
 			w.knocked.Store(false)
 			return
 		}
-		o.logger.Warn("no reply from ", w.destination.AddrString(), " for ", o.silence, ", knocked again")
+		if o.spa2 != nil {
+			o.logger.Warn("no reply from ", w.destination.AddrString(), " for ", o.silence, ", knocked again over ", carrier)
+		} else {
+			o.logger.Warn("no reply from ", w.destination.AddrString(), " for ", o.silence, ", knocked again")
+		}
 		knockedAt := time.Now().UnixNano()
 		time.AfterFunc(o.silence, func() {
 			if !w.closed.Load() && w.lastRead.Load() < knockedAt {

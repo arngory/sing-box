@@ -439,21 +439,24 @@ func (o *Outbound) sendSPA2Packet(ctx context.Context, destination M.Socksaddr, 
 	return nil
 }
 
-// dialSPA2Once dials after SPA v2 (spa-v2.md §7, §10): on a failed dial one more
-// packet over the carrier in use (the slot may have turned), then the carriers
-// after it in turn (UDP, ClientHello, bare TCP); the one that worked is kept
-// until the network changes. The version of its knocks: spaDst (spa3.go).
-func (o *Outbound) dialSPA2Once(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+// dialSPA2Once dials after SPA v2 (spa-v2.md §7, §10): while no dial got through on this network, a dial that has not
+// connected soon after the knock knocks over the next carriers beside it (dialHedged, hedge.go); on a failed dial one
+// more packet over the carrier in use (the slot may have turned), then the carriers after it in turn (UDP,
+// ClientHello, bare TCP). The one that worked is kept until the network changes, and in the cache file for this
+// network. The version of its knocks: spaDst (spa3.go). It reports the carrier of the knock the connection followed.
+func (o *Outbound) dialSPA2Once(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, Carrier, error) {
 	if _, err := o.knock(ctx, destination, false); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	// the retries are shared with parallel dials (reknock): a packet sent after this dial started serves it
 	// too, so a slot turn that breaks many dials sends one packet, not one per dial
+	from := o.carrier()
 	attempt := time.Now()
-	conn, err := o.dialPeer(ctx, network, destination)
+	conn, opener, err := o.dialHedged(ctx, network, destination, from)
 	current := o.carrier()
 	order := o.carriers
 	if err != nil {
+		from, opener = current, current
 		o.logger.DebugContext(ctx, "dial after SPA failed, sending it once more: ", err)
 		if _, knockErr := o.reknock(ctx, destination, attempt, current, o.sendSPA2); knockErr == nil {
 			attempt = time.Now()
@@ -474,15 +477,21 @@ func (o *Outbound) dialSPA2Once(ctx context.Context, network string, destination
 		attempt = time.Now()
 		conn, err = o.dialPeer(ctx, network, destination)
 		// a knock over this carrier after the earlier ones failed opened it (this dial's or a parallel one's)
-		if err == nil && o.spa2Carrier.CompareAndSwap(int32(current), int32(carrier)) {
-			o.logger.InfoContext(ctx, "SPA v2 goes over ", carrier, " on this network (", current, " did not open ", destination.AddrString(), ")")
-		}
+		opener = carrier
 	}
 	if err != nil {
 		o.forgetBefore(ctx, destination, attempt)
-		return nil, err
+		o.dialFailed(ctx)
+		return nil, 0, err
 	}
 	o.passed(destination)
+	var answer *answerHook
+	if N.NetworkName(network) == N.NetworkUDP {
+		// a UDP dial proves nothing of the knock: the flow's first answer does
+		answer = o.answerFor(ctx, destination, o.knockedV2(ctx, destination))
+	} else {
+		o.useCarrier(ctx, destination, from, opener)
+	}
 	// a new TCP connection waits its turn to say hello past a burst's first eight, while three to the node have not
 	// heard from it yet (R5, handshakes.go);
 	// the dial itself is not held, so the SPA retries of parallel dials stay shared
@@ -490,16 +499,16 @@ func (o *Outbound) dialSPA2Once(ctx context.Context, network string, destination
 		release, err := o.handshakes.acquire(ctx, destination.String())
 		if err != nil {
 			conn.Close()
-			return nil, err
+			return nil, 0, err
 		}
 		conn = &gatedConn{Conn: conn, release: release}
 	}
 	o.touch(destination)
-	conn = o.trackConn(conn, destination)
+	conn = o.trackConn(conn, destination, answer)
 	if N.NetworkName(network) == N.NetworkUDP {
-		return o.watchConn(conn, destination), nil
+		return o.watchConn(conn, destination), opener, nil
 	}
-	return conn, nil
+	return conn, opener, nil
 }
 
 // dialPeer dials the service; a UDP flow to a service with a rotating port
@@ -585,20 +594,30 @@ func (o *Outbound) use(destination M.Socksaddr, delta int) {
 	t.access.Unlock()
 }
 
-func (o *Outbound) trackConn(conn net.Conn, destination M.Socksaddr) net.Conn {
+func (o *Outbound) trackConn(conn net.Conn, destination M.Socksaddr, answer *answerHook) net.Conn {
 	o.use(destination, 1)
-	return &trackedConn{Conn: conn, done: func() { o.use(destination, -1) }}
+	return &trackedConn{Conn: conn, done: func() { o.use(destination, -1) }, answer: answer}
 }
 
-func (o *Outbound) trackPacketConn(conn net.PacketConn, destination M.Socksaddr) net.PacketConn {
+func (o *Outbound) trackPacketConn(conn net.PacketConn, destination M.Socksaddr, answer *answerHook) net.PacketConn {
 	o.use(destination, 1)
-	return &trackedPacketConn{PacketConn: conn, done: func() { o.use(destination, -1) }}
+	return &trackedPacketConn{PacketConn: conn, done: func() { o.use(destination, -1) }, answer: answer}
 }
 
 type trackedConn struct {
 	net.Conn
 	once sync.Once
 	done func()
+	// a UDP flow: its first answer (hedge.go)
+	answer *answerHook
+}
+
+func (c *trackedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.answer.answered()
+	}
+	return n, err
 }
 
 func (c *trackedConn) Close() error {
@@ -610,8 +629,17 @@ func (c *trackedConn) Upstream() any { return c.Conn }
 
 type trackedPacketConn struct {
 	net.PacketConn
-	once sync.Once
-	done func()
+	once   sync.Once
+	done   func()
+	answer *answerHook
+}
+
+func (c *trackedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if err == nil {
+		c.answer.answered()
+	}
+	return n, addr, err
 }
 
 func (c *trackedPacketConn) Close() error {

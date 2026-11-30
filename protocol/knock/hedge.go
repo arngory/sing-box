@@ -1,0 +1,495 @@
+package knock
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"net"
+	"slices"
+	"strconv"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+)
+
+// The first connection to a node on a network, neko. A knock that does not arrive (UDP cut on the way) showed only as
+// a dial that hung until the dialer's connect timeout (5 s), twice over the carrier, before the next one was tried:
+// 10-16 s before the first connection of a fresh core. Now:
+//   - a dial after a knock that has not connected in hedgeDelay sends a knock over the next carrier beside it, and a
+//     second dial after that knock; the first dial goes on (a lossy network's SYN retransmits are not cut), and the
+//     first of them to connect is taken. Each carrier once per dial, shared with parallel dials as reknock is; only
+//     while no dial got through on this network;
+//   - the carrier that opened the node is kept in the cache file for the network and the node, and the next core
+//     on that network knocks over it first (carrierMemory);
+//   - a UDP flow's re-knock on silence goes over the next carrier (watchdog).
+
+// hedgeDelay: a dial after a knock that has not connected this long knocks over the next carrier beside it. A knock
+// that arrived opens the access within milliseconds, and the SYN after it is answered within a round trip.
+const hedgeDelay = 1500 * time.Millisecond
+
+// carrierMemoryAge: a carrier kept longer than this is forgotten, and the first one is tried again (UDP may have
+// come back on that network).
+const carrierMemoryAge = 24 * time.Hour
+
+// carrierMemory is what the cache file keeps of the carriers (experimental/cachefile, knock.go): by a key that is a
+// hash of the node and the network, no address in it.
+type carrierMemory interface {
+	LoadKnockCarrier(key string) (carrier int32, learned time.Time, loaded bool)
+	StoreKnockCarrier(key string, carrier int32, learned time.Time) error
+	DeleteKnockCarrier(key string) error
+}
+
+// netSession is the outbound's state for one network (a generation): what the memory gave, the knocks, the first
+// opening. Under Outbound.sessionAccess, which is taken after a target's lock, never before.
+type netSession struct {
+	generation uint64
+	started    bool
+	// key: the memory's key on this network ("" while the network is unknown); stored: what the memory holds for it
+	key       string
+	stored    Carrier
+	hasStored bool
+	// remembered: the carrier the memory gave for this network, in use until a dial proves or disproves it
+	remembered    Carrier
+	hasRemembered bool
+	// proven: a dial got through on this network and none failed since (no hedging then)
+	proven  bool
+	learned Carrier
+	// the first knock on this network and how many went; whether the node opened yet (the log of the first opening)
+	firstKnock time.Time
+	knocks     int
+	opened     bool
+}
+
+// sessionLocked is the session of the network in use, a new one after a network change. A session whose network
+// was not known yet (the core's network environment is set a moment after it starts) looks the memory up again.
+func (o *Outbound) sessionLocked() *netSession {
+	s := &o.session
+	generation := o.generation.Load()
+	if !s.started || s.generation != generation {
+		*s = netSession{generation: generation, started: true}
+	}
+	if s.key == "" && !s.proven {
+		o.recallLocked(s)
+	}
+	return s
+}
+
+// recallLocked looks up the carrier the memory keeps for this network and puts it in use.
+func (o *Outbound) recallLocked(s *netSession) {
+	s.key = o.memoryKey()
+	memory := o.memory()
+	if s.key == "" || memory == nil {
+		return
+	}
+	value, learned, loaded := memory.LoadKnockCarrier(s.key)
+	if !loaded {
+		return
+	}
+	carrier := Carrier(value)
+	age := time.Since(learned)
+	if age > carrierMemoryAge || age < -time.Hour || !slices.Contains(o.carriers, carrier) {
+		// stale, from a clock gone wrong, or of a list the node no longer gives: the first carrier again
+		memory.DeleteKnockCarrier(s.key)
+		return
+	}
+	s.stored, s.hasStored = carrier, true
+	if carrier == o.carriers[0] {
+		return
+	}
+	s.remembered, s.hasRemembered = carrier, true
+	o.spa2Carrier.Store(int32(carrier))
+	o.logger.Debug("knock: ", o.Tag(), ": ", carrier, " opened the node on this network before, knocking over it first")
+}
+
+// recall puts in use what the memory keeps for this network (SPA v2), before a knock reads the carrier.
+func (o *Outbound) recall() {
+	if o.spa2 == nil {
+		return
+	}
+	o.sessionAccess.Lock()
+	o.sessionLocked()
+	o.sessionAccess.Unlock()
+}
+
+// memory is the box's cache file, when it has one.
+func (o *Outbound) memory() carrierMemory {
+	memory, _ := service.FromContext[adapter.CacheFile](o.ctx).(carrierMemory)
+	return memory
+}
+
+// memoryKey hashes the node (its SPA node_id, the detour it is reached by) and the network in use; "" while the
+// network is not known.
+func (o *Outbound) memoryKey() string {
+	network := o.networkID()
+	if network == "" {
+		return ""
+	}
+	digest := sha256.New()
+	digest.Write([]byte("niko knock carrier\x00"))
+	digest.Write(o.spa2.nodeID[:])
+	digest.Write([]byte("\x00" + o.detour + "\x00" + network))
+	return hex.EncodeToString(digest.Sum(nil)[:16])
+}
+
+// networkID names the network in use as the core knows it: its environment (a hash of the gateways, the Wi-Fi's
+// SSID or the gateway's hardware address, route/network_environment.go) and the default interface. "" when the
+// environment is not known yet.
+func (o *Outbound) networkID() string {
+	if o.testNetwork != nil {
+		return o.testNetwork()
+	}
+	networkManager := service.FromContext[adapter.NetworkManager](o.ctx)
+	if networkManager == nil {
+		return ""
+	}
+	environment := networkManager.NetworkEnvironment()
+	if environment == 0 {
+		return ""
+	}
+	var name string
+	if networkManager.InterfaceMonitor() != nil {
+		if iface := networkManager.DefaultNetworkInterface(); iface != nil {
+			name = iface.Name
+		}
+	}
+	return strconv.FormatUint(environment, 16) + " " + name
+}
+
+// countKnock: a knock went at sent on this network.
+func (o *Outbound) countKnock(sent time.Time) {
+	o.sessionAccess.Lock()
+	s := o.sessionLocked()
+	if s.firstKnock.IsZero() {
+		s.firstKnock = sent
+	}
+	s.knocks++
+	o.sessionAccess.Unlock()
+}
+
+// useCarrier: a dial (or a UDP flow's answer) got through after a knock over carrier, while from was in use. The
+// carrier is used on this network from now on and kept in the memory; the first carrier is no news to keep.
+func (o *Outbound) useCarrier(ctx context.Context, destination M.Socksaddr, from, carrier Carrier) {
+	if o.spa2 == nil {
+		return
+	}
+	if from != carrier && o.spa2Carrier.CompareAndSwap(int32(from), int32(carrier)) {
+		o.logger.InfoContext(ctx, "SPA v2 goes over ", carrier, " on this network (", from, " did not open ", destination.AddrString(), ")")
+	}
+	o.sessionAccess.Lock()
+	s := o.sessionLocked()
+	if s.proven && s.learned == carrier {
+		o.sessionAccess.Unlock()
+		return
+	}
+	s.proven, s.learned = true, carrier
+	if key := o.memoryKey(); key != s.key && key != "" {
+		// the network became known after the session began
+		s.key, s.hasStored = key, false
+		if memory := o.memory(); memory != nil {
+			if value, _, loaded := memory.LoadKnockCarrier(key); loaded {
+				s.stored, s.hasStored = Carrier(value), true
+			}
+		}
+	}
+	key := s.key
+	var store, forget bool
+	switch {
+	case key == "":
+	case carrier == o.carriers[0]:
+		forget = s.hasStored
+		s.hasStored = false
+	case !s.hasStored || s.stored != carrier:
+		store = true
+		s.stored, s.hasStored = carrier, true
+	}
+	o.sessionAccess.Unlock()
+	memory := o.memory()
+	if memory == nil {
+		return
+	}
+	var err error
+	if forget {
+		err = memory.DeleteKnockCarrier(key)
+	} else if store {
+		err = memory.StoreKnockCarrier(key, int32(carrier), time.Now())
+	}
+	if err != nil {
+		o.logger.DebugContext(ctx, "knock: keep the carrier: ", err)
+	}
+}
+
+// dialFailed: a dial on this network said the node did not open (nodesFailure). Dials hedge again; a carrier the
+// memory gave and no dial proved is forgotten, and the first carrier is used again.
+func (o *Outbound) dialFailed(ctx context.Context) {
+	if o.spa2 == nil || !nodesFailure(ctx) {
+		return
+	}
+	o.sessionAccess.Lock()
+	s := o.sessionLocked()
+	wasProven := s.proven
+	s.proven = false
+	remembered := s.hasRemembered && !wasProven
+	var key string
+	if remembered {
+		s.hasRemembered, s.hasStored = false, false
+		key = s.key
+	}
+	carrier := s.remembered
+	o.sessionAccess.Unlock()
+	if !remembered {
+		return
+	}
+	if o.spa2Carrier.CompareAndSwap(int32(carrier), int32(o.carriers[0])) {
+		o.logger.InfoContext(ctx, "knock: ", o.Tag(), ": ", carrier, " kept for this network did not open the node, ", o.carriers[0], " first again")
+	}
+	if memory := o.memory(); memory != nil && key != "" {
+		memory.DeleteKnockCarrier(key)
+	}
+}
+
+// opened logs the node's first opening on this network: the carrier, the attempt (the knocks sent on this network
+// up to it), the time from the first knock, whether v2 followed v3, and whether the carrier came from the memory.
+// No address: the outbound's tag names the node.
+func (o *Outbound) opened(ctx context.Context, carrier Carrier, v2 bool) {
+	if o.spa2 == nil {
+		return
+	}
+	o.sessionAccess.Lock()
+	s := o.sessionLocked()
+	if s.opened {
+		o.sessionAccess.Unlock()
+		return
+	}
+	s.opened = true
+	knocks, first := s.knocks, s.firstKnock
+	remembered := s.hasRemembered && s.remembered == carrier
+	o.sessionAccess.Unlock()
+	var elapsed int64
+	if !first.IsZero() {
+		elapsed = time.Since(first).Milliseconds()
+	}
+	o.logger.InfoContext(ctx, "knock: ", o.Tag(), " opened over ", carrier, ", attempt ", knocks, ", ",
+		elapsed, " ms after the first knock, v2 fallback ", yesNo(v2), ", carrier from memory ", yesNo(remembered))
+}
+
+func yesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
+}
+
+// knockedV2 reports whether a dial's knocks at destination are v2 on a node that takes v3 (the fallback, or an
+// address that keeps v2 after it).
+func (o *Outbound) knockedV2(ctx context.Context, destination M.Socksaddr) bool {
+	return o.spa2 != nil && o.spa2.v3 && destination.IsIP() && !o.spaDst(ctx, destination).IsValid()
+}
+
+// answerHook runs once, on a UDP flow's first answer: a UDP dial proves nothing of the knock, an answer does.
+type answerHook struct {
+	done atomic.Bool
+	fn   func()
+}
+
+func (h *answerHook) answered() {
+	if h != nil && !h.done.Load() && h.done.CompareAndSwap(false, true) {
+		h.fn()
+	}
+}
+
+// answerFor: on the first answer of a UDP flow to destination, the carrier of the last knock there opened the node.
+func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bool) *answerHook {
+	if o.spa2 == nil {
+		return nil
+	}
+	ctx = context.WithoutCancel(ctx)
+	from := o.carrier()
+	return &answerHook{fn: func() {
+		carrier := o.lastCarrier(destination)
+		o.useCarrier(ctx, destination, from, carrier)
+		o.opened(ctx, carrier, v2)
+	}}
+}
+
+// lastCarrier is the carrier of the last knock at destination on this network (the one in use without one).
+func (o *Outbound) lastCarrier(destination M.Socksaddr) Carrier {
+	t := o.target(destination.AddrString())
+	t.access.Lock()
+	defer t.access.Unlock()
+	if t.lastSent.IsZero() || t.sentGeneration != o.generation.Load() {
+		return o.carrier()
+	}
+	return t.lastCarrier
+}
+
+// silenceCarrier: a UDP flow's re-knock on silence goes over the carrier after the last knock's (SPA v2; wraps
+// around): the last one's access did not come back.
+func (o *Outbound) silenceCarrier(destination M.Socksaddr) Carrier {
+	if o.spa2 == nil || len(o.carriers) < 2 {
+		return o.carrier()
+	}
+	index := slices.Index(o.carriers, o.lastCarrier(destination))
+	return o.carriers[(index+1)%len(o.carriers)]
+}
+
+// hedgeCarriers: the carriers a TCP dial after a knock over current may knock over beside it, in their order, while
+// no dial got through on this network. A UDP dial connects at once and is not hedged.
+func (o *Outbound) hedgeCarriers(network string, current Carrier) []Carrier {
+	if o.spa2 == nil || N.NetworkName(network) != N.NetworkTCP || len(o.carriers) < 2 {
+		return nil
+	}
+	o.sessionAccess.Lock()
+	proven := o.sessionLocked().proven
+	o.sessionAccess.Unlock()
+	if proven {
+		return nil
+	}
+	var hedges []Carrier
+	for _, c := range o.carriers {
+		if c != current {
+			hedges = append(hedges, c)
+		}
+	}
+	return hedges
+}
+
+// lastSent is when the last knock at destination on this network was sent (zero: none).
+func (o *Outbound) lastSent(destination M.Socksaddr) time.Time {
+	t := o.target(destination.AddrString())
+	t.access.Lock()
+	defer t.access.Unlock()
+	if t.sentGeneration != o.generation.Load() {
+		return time.Time{}
+	}
+	return t.lastSent
+}
+
+type dialResult struct {
+	conn  net.Conn
+	err   error
+	first bool
+	// when the dial ended
+	at time.Time
+}
+
+// errHedgeSkipped: a hedge that dialled nothing, the knock over its carrier came before the dial began
+var errHedgeSkipped = errors.New("knock: hedge skipped")
+
+// dialHedged dials destination after a knock over current. While the dial has not connected, each hedgeDelay after
+// the knock it follows one more carrier is knocked over (hedgeCarriers) and dialled after; the first connection is
+// taken, the others closed. The first dial is never cut short: a SYN it sends again after the access opened gets
+// through as well. It reports the carrier that opened the node: that of the last knock beside the dial before the
+// connection, whichever dial connected (the first dial's SYN sent again after it may be the first through), or
+// current when there was none.
+func (o *Outbound) dialHedged(ctx context.Context, network string, destination M.Socksaddr, current Carrier) (net.Conn, Carrier, error) {
+	hedges := o.hedgeCarriers(network, current)
+	if len(hedges) == 0 {
+		conn, err := o.dialPeer(ctx, network, destination)
+		return conn, current, err
+	}
+	attempt := time.Now()
+	// the knock this dial follows: its own, or a parallel dial's moments ago
+	base := o.lastSent(destination)
+	if base.IsZero() || attempt.Sub(base) > hedgeDelay {
+		base = attempt
+	}
+	dialCtx, cancel := context.WithCancel(ctx)
+	results := make(chan dialResult, 1+len(hedges))
+	pending := 1
+	go func() {
+		conn, err := o.dialPeer(dialCtx, network, destination)
+		results <- dialResult{conn: conn, err: err, first: true, at: time.Now()}
+	}()
+	timer := time.NewTimer(time.Until(base.Add(hedgeDelay)))
+	defer timer.Stop()
+	next := 0
+	// when each hedge began
+	launched := make([]time.Time, 0, len(hedges))
+	var firstErr, otherErr error
+	for {
+		select {
+		case r := <-results:
+			pending--
+			if r.err == nil {
+				cancel()
+				go closeLosers(results, pending)
+				opener := current
+				for i, at := range launched {
+					if at.Before(r.at) {
+						opener = hedges[i]
+					}
+				}
+				return r.conn, opener, nil
+			}
+			if r.first {
+				firstErr = r.err
+			} else if otherErr == nil && !errors.Is(r.err, errHedgeSkipped) {
+				otherErr = r.err
+			}
+			if pending == 0 {
+				cancel()
+				if firstErr == nil {
+					firstErr = otherErr
+				}
+				return nil, current, firstErr
+			}
+		case <-timer.C:
+			if ctx.Err() != nil || next >= len(hedges) {
+				continue
+			}
+			carrier := hedges[next]
+			next++
+			pending++
+			launched = append(launched, time.Now())
+			go func() {
+				results <- o.hedge(ctx, dialCtx, network, destination, base, attempt, carrier)
+			}()
+			if next < len(hedges) {
+				timer.Reset(time.Until(base.Add(time.Duration(next+1) * hedgeDelay)))
+			}
+		}
+	}
+}
+
+// hedge knocks over carrier unless a knock over it went after base (a parallel dial's, shared as reknock does), then
+// dials; a knock over it that ended before this dial began leaves nothing to dial after. The knock runs under the
+// caller's ctx, not the dial's: when another dial connects first, a knock parallel dials wait for still ends.
+func (o *Outbound) hedge(ctx, dialCtx context.Context, network string, destination M.Socksaddr, base, attempt time.Time, carrier Carrier) dialResult {
+	knocked, err := o.knockOnce(ctx, destination, func(t *target, _ bool) bool {
+		return t.lastByCarrier[carrier].After(base)
+	}, carrier, func(ctx context.Context, destination M.Socksaddr) error {
+		return o.sendSPA2Over(ctx, destination, carrier)
+	}, false)
+	if err != nil {
+		return dialResult{err: err}
+	}
+	if !knocked {
+		t := o.target(destination.AddrString())
+		t.access.Lock()
+		before := t.lastByCarrier[carrier].Before(attempt)
+		t.access.Unlock()
+		if before {
+			return dialResult{err: errHedgeSkipped}
+		}
+	}
+	if dialCtx.Err() != nil {
+		return dialResult{err: dialCtx.Err()}
+	}
+	o.logger.DebugContext(ctx, "no connection ", hedgeDelay, " after the knock, dialling after one over ", carrier, " beside it")
+	conn, err := o.dialPeer(dialCtx, network, destination)
+	return dialResult{conn: conn, err: err, at: time.Now()}
+}
+
+// closeLosers closes the connections of the dials still under way that connect after the first.
+func closeLosers(results <-chan dialResult, pending int) {
+	for ; pending > 0; pending-- {
+		if r := <-results; r.err == nil {
+			r.conn.Close()
+		}
+	}
+}
