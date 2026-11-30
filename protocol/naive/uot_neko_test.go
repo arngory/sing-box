@@ -8,12 +8,14 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/uot"
@@ -199,6 +201,8 @@ type uotDialer struct {
 	address string
 	dials   atomic.Int64
 	fail    atomic.Bool
+	// isConnect: the streams of DialContext (no address per packet)
+	isConnect bool
 }
 
 var errNodeGone = errors.New("the node is gone")
@@ -214,7 +218,7 @@ func (d *uotDialer) dial(destination M.Socksaddr) func() (*uot.Conn, error) {
 			return nil, err
 		}
 		client := &uot.Client{Version: uot.Version}
-		return client.DialEarlyConn(newBufferedStreamConn(conn), false, destination)
+		return client.DialEarlyConn(newBufferedStreamConn(conn), d.isConnect, destination)
 	}
 }
 
@@ -484,5 +488,85 @@ func TestNekoUoTBadDestinationKeepsStream(t *testing.T) {
 	}
 	if dials := dialer.dials.Load(); dials != 1 {
 		t.Errorf("%d streams opened, want 1", dials)
+	}
+}
+
+// chunkStream hands out what it is sent, one chunk a Read, and notes how much each Read could take.
+type chunkStream struct {
+	net.Conn
+	chunks chan []byte
+	sizes  []int
+	rest   []byte
+}
+
+func (s *chunkStream) Read(p []byte) (int, error) {
+	s.sizes = append(s.sizes, len(p))
+	if len(s.rest) == 0 {
+		chunk, ok := <-s.chunks
+		if !ok {
+			return 0, io.EOF
+		}
+		s.rest = chunk
+	}
+	n := copy(p, s.rest)
+	s.rest = s.rest[n:]
+	return n, nil
+}
+
+// TestNekoUoTBufferFollowsStream: a quiet stream is read with the small buffer, a busy one (a read filled the buffer)
+// with the large one, and after the busy stretch a small read brings the small buffer back for the wait.
+func TestNekoUoTBufferFollowsStream(t *testing.T) {
+	stream := &chunkStream{chunks: make(chan []byte, 16)}
+	conn := newBufferedStreamConn(stream)
+	for _, size := range []int{100, uotReadBufferSize * 2, 200} {
+		stream.chunks <- make([]byte, size)
+	}
+	close(stream.chunks)
+	if _, err := io.ReadAll(conn); err != nil {
+		t.Fatal(err)
+	}
+	// 100 B into 4 KiB; 128 KiB: 4 KiB filled whole, 64 KiB filled whole, the 60 KiB left; 200 B, still into 64 KiB
+	// after a busy read; the wait for more (EOF here) in 4 KiB again
+	want := []int{
+		uotIdleBufferSize, uotIdleBufferSize, uotReadBufferSize, uotReadBufferSize, uotReadBufferSize,
+		uotIdleBufferSize,
+	}
+	if !slices.Equal(stream.sizes, want) {
+		t.Fatalf("reads of the stream took %v, want %v", stream.sizes, want)
+	}
+	if conn.buffer != nil {
+		t.Error("the buffer is kept after the stream ended")
+	}
+}
+
+// TestNekoUoTConnectedSource: a socket of DialContext gives its destination as its remote address (cronet's stream
+// has none), so sing's UnbindPacketConn, which the router reads it through under udp_connect, gives each packet a
+// source, a name included.
+func TestNekoUoTConnectedSource(t *testing.T) {
+	node := newFakeUoTNode(t)
+	destination := M.ParseSocksaddrHostPort("echo.example", 53)
+	dialer := &uotDialer{address: node.listener.Addr().String(), isConnect: true}
+	conn, err := newReopeningUoTConn(context.Background(), logger.NOP(), true, destination, dialer.dial(destination))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if conn.RemoteAddr() != destination {
+		t.Fatalf("remote address %v, want %s", conn.RemoteAddr(), destination)
+	}
+	unbound := bufio.NewUnbindPacketConn(conn)
+	if _, err = conn.Write([]byte("query")); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan uotRead, 1)
+	go func() {
+		buffer := buf.New()
+		defer buffer.Release()
+		source, err := unbound.ReadPacket(buffer)
+		result <- uotRead{payload: string(buffer.Bytes()), destination: source, err: err}
+	}()
+	read := awaitRead(t, result)
+	if read.err != nil || read.payload != "query" || read.destination != destination {
+		t.Fatalf("read %q from %s, %v", read.payload, read.destination, read.err)
 	}
 }

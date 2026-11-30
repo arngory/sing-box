@@ -29,27 +29,36 @@ import (
 // carried anything and before uotReopenMinAge is a refusal or a node that is not there: its error is the socket's.
 
 const (
-	// uotReadBufferSize: what one read of the stream may take, as the server's A/B took it (64 KiB: 29.6 Mbit/s of a
-	// 30 Mbit/s path)
+	// uotReadBufferSize: what one read of the stream may take while the stream is busy, as the server's A/B took it
+	// (64 KiB: 29.6 Mbit/s of a 30 Mbit/s path)
 	uotReadBufferSize = 64 << 10
+	// uotIdleBufferSize: what a read takes while the stream is quiet: hundreds of UDP sessions (DHT, games) wait in
+	// a read each, and hold this much, not uotReadBufferSize
+	uotIdleBufferSize = 4 << 10
 	// uotReopenMinAge: a stream that brought no packet is taken for an idle one the node ended only after this long;
 	// before, its end is the socket's error
 	uotReopenMinAge = 30 * time.Second
 )
 
 // bufferedStreamConn reads its stream through a buffer; writes go to the stream as they are. Its reader is never
-// replaced by the one under it (ReaderReplaceable): what the buffer holds would be lost. The buffer comes from sing's
-// pool on the first read and goes back once the stream failed: only the goroutine that reads touches it, so a Close
-// from another one cannot pull it from under a read, and a socket whose stream ended holds none.
+// replaced by the one under it (ReaderReplaceable): what the buffer holds would be lost.
+//
+// The buffer follows the stream: a read starts with uotIdleBufferSize; one that fills the buffer whole takes
+// uotReadBufferSize the next time, and one that brings no more than uotIdleBufferSize goes back to the small one, so
+// a socket that waits for its next packet holds 4 KiB. Buffers come from sing's pool and go back once empty or once
+// the stream failed: only the goroutine that reads touches them, so a Close from another one cannot pull one from
+// under a read, and a socket whose stream ended holds none.
 type bufferedStreamConn struct {
 	net.Conn
 	buffer *buf.Buffer
+	// size: what the next read of the stream takes
+	size int
 	// err: what the stream said along with the last bytes it brought, told once they are read
 	err error
 }
 
 func newBufferedStreamConn(conn net.Conn) *bufferedStreamConn {
-	return &bufferedStreamConn{Conn: conn}
+	return &bufferedStreamConn{Conn: conn, size: uotIdleBufferSize}
 }
 
 func (c *bufferedStreamConn) Read(p []byte) (int, error) {
@@ -60,11 +69,21 @@ func (c *bufferedStreamConn) Read(p []byte) (int, error) {
 		if c.err != nil {
 			return 0, c.release()
 		}
+		if c.buffer != nil && c.buffer.Cap() != c.size {
+			c.buffer.Release()
+			c.buffer = nil
+		}
 		if c.buffer == nil {
-			c.buffer = buf.NewSize(uotReadBufferSize)
+			c.buffer = buf.NewSize(c.size)
 		}
 		c.buffer.Reset()
 		n, err := c.buffer.ReadOnceFrom(c.Conn)
+		switch {
+		case n == c.buffer.Cap():
+			c.size = uotReadBufferSize
+		case n <= uotIdleBufferSize:
+			c.size = uotIdleBufferSize
+		}
 		if n == 0 {
 			if err == nil {
 				return 0, nil
@@ -157,8 +176,10 @@ func newReopeningUoTConn(ctx context.Context, logger logger.ContextLogger, isCon
 		minAge:      uotReopenMinAge,
 		now:         time.Now,
 		localAddr:   conn.LocalAddr(),
-		remoteAddr:  conn.RemoteAddr(),
-		changed:     make(chan struct{}),
+		// cronet's stream has no remote address: a socket of udp_connect is read through sing's UnbindPacketConn,
+		// which takes the source of every packet from here
+		remoteAddr: destination,
+		changed:    make(chan struct{}),
 	}
 	c.current = &uotStream{conn: conn, opened: c.now()}
 	return c, nil
