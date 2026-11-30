@@ -346,18 +346,59 @@ type answerHook struct {
 	// the flow's first and last writes (UnixNano): its hedges count from the first, an answer is to a write before it
 	firstWrite, lastWrite atomic.Int64
 	written               chan struct{}
+	// a hedged flow's last datagram, sent once more after each hedge's knock (replay), by send; replayed is the
+	// carrier of the hedge whose replay is the flow's last write (-1: the flow's own)
+	hedged       atomic.Bool
+	packetAccess sync.Mutex
+	packet       []byte
+	packetAddr   net.Addr
+	send         func(p []byte, addr net.Addr)
+	replayed     atomic.Int32
 }
 
-// wrote: the flow sent something, which the node may answer.
-func (h *answerHook) wrote() {
+// wrote: the flow sent p (to addr), which the node may answer.
+func (h *answerHook) wrote(p []byte, addr net.Addr) {
 	if h == nil || h.done.Load() {
 		return
 	}
 	now := time.Now().UnixNano()
 	h.lastWrite.Store(now)
+	h.replayed.Store(-1)
+	if h.hedged.Load() {
+		// a copy: the caller reuses its buffer, and a replay may be sending the last one
+		packet := append([]byte(nil), p...)
+		h.packetAccess.Lock()
+		h.packet, h.packetAddr = packet, addr
+		h.packetAccess.Unlock()
+	}
 	if h.firstWrite.Load() == 0 && h.firstWrite.CompareAndSwap(0, now) {
 		close(h.written)
 	}
+}
+
+// replay sends the flow's last datagram once more, after the knock over carrier opened the access: a QUIC client
+// repeats its Initial ever more rarely (1 s, 2 s, 4 s), and the flow would wait for it. A packet the node got twice
+// is dropped as a duplicate (QUIC's packet numbers, WireGuard's initiation timestamp and counters).
+// An answer to it credits carrier only when credit says its packet left (a TCP carrier whose connection failed sent
+// nothing, and the access another knock opened answers the replay as well).
+func (h *answerHook) replay(carrier Carrier, credit bool) bool {
+	if h.done.Load() || h.send == nil {
+		return false
+	}
+	h.packetAccess.Lock()
+	packet, addr := h.packet, h.packetAddr
+	h.packetAccess.Unlock()
+	if packet == nil {
+		return false
+	}
+	if credit {
+		h.replayed.Store(int32(carrier))
+	} else {
+		h.replayed.Store(-1)
+	}
+	h.lastWrite.Store(time.Now().UnixNano())
+	h.send(packet, addr)
+	return true
 }
 
 func (h *answerHook) answered() {
@@ -383,21 +424,40 @@ func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bo
 	ctx = context.WithoutCancel(ctx)
 	from, generation := o.carrier(), o.generation.Load()
 	hook := &answerHook{stop: make(chan struct{}), written: make(chan struct{})}
+	hook.replayed.Store(-1)
+	// the knock the flow follows: a packet that left before it opened nothing for this flow
+	knockedAt := o.knockedOver(destination, from)
+	since := knockedAt
+	if since.IsZero() {
+		since = time.Now()
+	}
 	hook.fn = func() {
 		// the answer is to the flow's last write before it at the latest: a packet that left after that write
-		// opened nothing for it
+		// opened nothing for it. A replay after a hedge's knock is that hedge's; to the flow's own write, the
+		// earliest hedge whose packet left a settle before it (the stealthier: a wrong one is moved on by a hedge
+		// or a failed dial within seconds, a wrong bare TCP would be kept a day), else the last packet before it
 		at := time.Now()
 		if last := hook.lastWrite.Load(); last != 0 {
 			at = time.Unix(0, last)
 		}
-		carrier, ok := o.lastWritten(destination, at, generation)
+		var carrier Carrier
+		ok := false
+		if replayed := hook.replayed.Load(); replayed >= 0 {
+			carrier, ok = Carrier(replayed), true
+		}
+		if !ok && hook.hedged.Load() {
+			carrier, ok = o.earliestSettled(destination, since, at.Add(-minSettle), generation, from)
+		}
+		if !ok {
+			carrier, ok = o.lastWritten(destination, since, at, generation)
+		}
 		if !ok {
 			carrier = from
 		}
 		o.useCarrier(ctx, destination, from, carrier, generation, creditAnswer)
 		o.opened(ctx, carrier, v2, generation)
 	}
-	o.hedgeFlow(ctx, destination, from, generation, o.knockedOver(destination, from), hook)
+	o.hedgeFlow(ctx, destination, from, generation, knockedAt, hook)
 	return hook
 }
 
@@ -417,6 +477,7 @@ func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, curre
 	if len(hedges) == 0 {
 		return
 	}
+	hook.hedged.Store(true)
 	go func() {
 		select {
 		case <-hook.written:
@@ -452,15 +513,38 @@ func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, curre
 			o.logger.DebugContext(ctx, "no answer ", hedgeDelay, " after the knock, knocking over ", carrier, " beside the flow")
 			knockCtx, cancel := context.WithTimeout(ctx, spa2TCPTimeout+time.Second)
 			stopKnock := context.AfterFunc(o.ctx, cancel)
-			o.knockOnce(knockCtx, destination, func(t *target, _ bool) bool {
+			_, err := o.knockOnce(knockCtx, destination, func(t *target, _ bool) bool {
 				return t.overAt(carrier, generation).After(fresh)
 			}, carrier, func(ctx context.Context, destination M.Socksaddr) error {
 				return o.sendSPA2Over(ctx, destination, carrier)
 			}, false)
 			stopKnock()
 			cancel()
+			if err == nil && generation == o.generation.Load() &&
+				hook.replay(carrier, o.wroteSince(destination, carrier, fresh, generation)) {
+				o.logger.DebugContext(ctx, "the flow's last datagram once more after the knock over ", carrier)
+			}
 		}
 	}()
+}
+
+// earliestSettled is the carrier but from whose last packet for destination on the network of generation left
+// first, after since and no later than at; false: none.
+func (o *Outbound) earliestSettled(destination M.Socksaddr, since, at time.Time, generation uint64, from Carrier) (Carrier, bool) {
+	t := o.target(destination.AddrString())
+	t.access.Lock()
+	defer t.access.Unlock()
+	var first time.Time
+	var carrier Carrier
+	for c := range t.wrote {
+		if Carrier(c) == from || t.wroteGeneration[c] != generation || !t.wrote[c].After(since) || t.wrote[c].After(at) {
+			continue
+		}
+		if first.IsZero() || t.wrote[c].Before(first) {
+			first, carrier = t.wrote[c], Carrier(c)
+		}
+	}
+	return carrier, !first.IsZero()
 }
 
 // wrote: a packet over carrier left for destination (sendSPA2Packet).
@@ -479,15 +563,16 @@ func (o *Outbound) wroteSince(destination M.Socksaddr, carrier Carrier, since ti
 	return t.wroteGeneration[carrier] == generation && t.wrote[carrier].After(since)
 }
 
-// lastWritten is the carrier of the last packet that left for destination before at, on the network of generation.
-func (o *Outbound) lastWritten(destination M.Socksaddr, at time.Time, generation uint64) (Carrier, bool) {
+// lastWritten is the carrier of the last packet that left for destination after since and before at, on the network
+// of generation.
+func (o *Outbound) lastWritten(destination M.Socksaddr, since, at time.Time, generation uint64) (Carrier, bool) {
 	t := o.target(destination.AddrString())
 	t.access.Lock()
 	defer t.access.Unlock()
 	var last time.Time
 	var carrier Carrier
 	for c := range t.wrote {
-		if t.wroteGeneration[c] == generation && t.wrote[c].After(last) && t.wrote[c].Before(at) {
+		if t.wroteGeneration[c] == generation && t.wrote[c].After(since) && t.wrote[c].After(last) && t.wrote[c].Before(at) {
 			last, carrier = t.wrote[c], Carrier(c)
 		}
 	}

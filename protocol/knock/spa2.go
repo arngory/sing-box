@@ -606,11 +606,17 @@ func (o *Outbound) use(destination M.Socksaddr, delta int) {
 
 func (o *Outbound) trackConn(conn net.Conn, destination M.Socksaddr, answer *answerHook) net.Conn {
 	o.use(destination, 1)
+	if answer != nil {
+		answer.send = func(p []byte, _ net.Addr) { conn.Write(p) }
+	}
 	return &trackedConn{Conn: conn, done: func() { o.use(destination, -1) }, answer: answer}
 }
 
 func (o *Outbound) trackPacketConn(conn net.PacketConn, destination M.Socksaddr, answer *answerHook) net.PacketConn {
 	o.use(destination, 1)
+	if answer != nil {
+		answer.send = func(p []byte, addr net.Addr) { conn.WriteTo(p, addr) }
+	}
 	return &trackedPacketConn{PacketConn: conn, done: func() { o.use(destination, -1) }, answer: answer}
 }
 
@@ -623,7 +629,7 @@ type trackedConn struct {
 }
 
 func (c *trackedConn) Write(p []byte) (int, error) {
-	c.answer.wrote()
+	c.answer.wrote(p, nil)
 	return c.Conn.Write(p)
 }
 
@@ -651,7 +657,7 @@ type trackedPacketConn struct {
 }
 
 func (c *trackedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	c.answer.wrote()
+	c.answer.wrote(p, addr)
 	return c.PacketConn.WriteTo(p, addr)
 }
 

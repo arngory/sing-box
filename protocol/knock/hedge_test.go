@@ -886,7 +886,7 @@ func TestKnockUDPNotSentNotWritten(t *testing.T) {
 	if err := o.sendSPA2Packet(context.Background(), destination, CarrierUDP, netip.Addr{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := o.lastWritten(destination, time.Now(), o.generation.Load()); ok {
+	if _, ok := o.lastWritten(destination, time.Time{}, time.Now(), o.generation.Load()); ok {
 		t.Fatal("a datagram that did not leave counts as written")
 	}
 }
@@ -1212,7 +1212,7 @@ func TestKnockUDPFlowHedgeNamesTheNode(t *testing.T) {
 	}
 	hook := o.answerFor(ctx, destination, false)
 	defer hook.close()
-	hook.wrote()
+	hook.wrote([]byte("hello"), nil)
 	for deadline := time.Now().Add(5 * time.Second); node.count(CarrierTLS) == 0; time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("no hedge")
@@ -1301,4 +1301,152 @@ func TestKnockUDPFlowHedgesAfterNetworkChange(t *testing.T) {
 	if !ok || took > 4*time.Second {
 		t.Fatalf("first answer after %v (%v)", took, ok)
 	}
+}
+
+// quicLike writes to the flow as a QUIC client repeats its Initial, at 0, 1, 3 and 7 s (a PTO of 1 s, doubled), and
+// reports when the first answer came (false: none by within).
+func quicLike(conn net.PacketConn, destination M.Socksaddr, within time.Duration) (time.Duration, bool) {
+	started := time.Now()
+	answered := make(chan time.Duration, 1)
+	go func() {
+		buffer := make([]byte, 2048)
+		conn.SetReadDeadline(started.Add(within))
+		if _, _, err := conn.ReadFrom(buffer); err == nil {
+			answered <- time.Since(started)
+		}
+		close(answered)
+	}()
+	for _, at := range []time.Duration{0, time.Second, 3 * time.Second, 7 * time.Second} {
+		select {
+		case took, ok := <-answered:
+			return took, ok
+		case <-time.After(time.Until(started.Add(at))):
+		}
+		conn.WriteTo([]byte("initial"), destination.UDPAddr())
+	}
+	took, ok := <-answered
+	return took, ok
+}
+
+// A QUIC flow where the UDP knock is lost repeats its Initial at 1 s, then 3 s: the node, open over the ClientHello
+// from about 1.9 s, would answer only at the 3 s repeat. The flow's last datagram goes once more after the hedge's
+// knock, the answer comes then, and the ClientHello is credited and kept; where only bare TCP opens, it is.
+func TestKnockUDPFlowReplayAfterHedge(t *testing.T) {
+	for _, c := range []struct {
+		arrives Carrier
+		within  time.Duration
+	}{{CarrierTLS, 2300 * time.Millisecond}, {CarrierTCP, 3800 * time.Millisecond}} {
+		t.Run(c.arrives.String(), func(t *testing.T) {
+			node := newLossyNode(t, c.arrives)
+			destination := udpService(t, node, nil)
+			o, _ := newCachedBox(t, Options{SPAv2: node.options}, filepath.Join(t.TempDir(), "cache.db"))
+			log := hooked(o, node, networkNamed("home"))
+			conn, err := o.ListenPacket(context.Background(), destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			took, ok := quicLike(conn, destination, 10*time.Second)
+			time.Sleep(50 * time.Millisecond)
+			t.Logf("first answer %v after the first write; knocks udp %d tls %d tcp %d", took.Round(10*time.Millisecond),
+				node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP))
+			if !ok || took > c.within {
+				t.Fatalf("first answer after %v (%v), want %v at most", took, ok, c.within)
+			}
+			if o.carrier() != c.arrives {
+				t.Fatalf("carrier %v, want %v", o.carrier(), c.arrives)
+			}
+			if kept, _, loaded := o.memory().LoadKnockCarrier(o.memoryKey()); !loaded || Carrier(kept) != c.arrives {
+				t.Fatalf("kept %v (%v), want %v", Carrier(kept), loaded, c.arrives)
+			}
+			if opened := log.matching("opened over"); len(opened) != 1 || !strings.Contains(opened[0], "opened over "+c.arrives.String()) {
+				t.Fatalf("the log of the first opening: %q", opened)
+			}
+		})
+	}
+}
+
+// The flow's own write after two hedges, answered: the earliest hedge whose packet left a settle before it is
+// credited, the stealthier, not the last one.
+func TestKnockUDPFlowCreditsEarliestSettledHedge(t *testing.T) {
+	node := newLossyNode(t, CarrierTLS)
+	o := newBox(t, Options{SPAv2: node.options})
+	hooked(o, node, networkNamed("home"))
+	destination := M.ParseSocksaddrHostPort("127.0.0.1", 443)
+	generation := o.generation.Load()
+	for _, c := range []Carrier{CarrierUDP, CarrierTLS, CarrierTCP} {
+		knockNow(t, o, destination, c)
+	}
+	carrier, ok := o.earliestSettled(destination, time.Time{}, time.Now(), generation, CarrierUDP)
+	if !ok || carrier != CarrierTLS {
+		t.Fatalf("credited %v (%v), want tls", carrier, ok)
+	}
+}
+
+// On a proven network, a new flow's answer to its knock over UDP is UDP's, a ClientHello of a dial's hedge long before
+// on the same network notwithstanding.
+func TestKnockUDPFlowOldHedgeNotCredited(t *testing.T) {
+	node := newLossyNode(t, CarrierUDP, CarrierTLS)
+	destination := udpService(t, node, nil)
+	o, _ := newCachedBox(t, Options{SPAv2: node.options}, filepath.Join(t.TempDir(), "cache.db"))
+	hooked(o, node, networkNamed("home"))
+	// a ClientHello of long ago on this network, then the node proven over UDP
+	knockNow(t, o, destination, CarrierTLS)
+	o.useCarrier(context.Background(), destination, CarrierUDP, CarrierUDP, o.generation.Load(), creditSave)
+	node.reset()
+	time.Sleep(2100 * time.Millisecond) // past the floor between forced knocks
+	o.forget(context.Background(), destination)
+	conn, err := o.ListenPacket(context.Background(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, ok := firstAnswer(conn, destination, 3*time.Second); !ok {
+		t.Fatal("no answer over UDP")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if o.carrier() != CarrierUDP {
+		t.Fatalf("carrier %v", o.carrier())
+	}
+	if _, _, loaded := o.memory().LoadKnockCarrier(o.memoryKey()); loaded {
+		t.Fatal("a carrier is kept")
+	}
+}
+
+// A hedge whose ClientHello did not leave (the TCP connection to the slot port failed) credits nothing to its
+// replay: the access UDP opened answers it.
+func TestKnockReplayCreditsOnlyALeftPacket(t *testing.T) {
+	node := newLossyNode(t, CarrierUDP)
+	destination := udpService(t, node, nil)
+	o := newBox(t, Options{SPAv2: node.options})
+	hooked(o, node, networkNamed("home"))
+	// the ClientHello's TCP connection fails: the hedge's knock does not leave
+	o.dialer = failingTCP{o.dialer}
+	ctx := context.Background()
+	if _, err := o.knock(ctx, destination, false); err != nil {
+		t.Fatal(err)
+	}
+	hook := o.answerFor(ctx, destination, false)
+	defer hook.close()
+	var sent atomic.Int32
+	hook.send = func([]byte, net.Addr) { sent.Add(1) }
+	hook.wrote([]byte("initial"), destination.UDPAddr())
+	for deadline := time.Now().Add(5 * time.Second); sent.Load() == 0; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no replay after the hedge")
+		}
+	}
+	if replayed := hook.replayed.Load(); replayed != -1 {
+		t.Fatalf("the replay credits %v, whose packet did not leave", Carrier(replayed))
+	}
+}
+
+// failingTCP is a dialer whose TCP connections fail.
+type failingTCP struct{ N.Dialer }
+
+func (d failingTCP) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if N.NetworkName(network) == N.NetworkTCP {
+		return nil, errors.New("connection refused")
+	}
+	return d.Dialer.DialContext(ctx, network, destination)
 }
