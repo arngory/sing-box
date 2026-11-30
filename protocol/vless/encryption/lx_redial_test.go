@@ -485,3 +485,105 @@ func TestZeroRTTRefusalReplayPolicy(t *testing.T) {
 		})
 	}
 }
+
+// stallingConn is a connection beneath a 0-RTT conn whose writes after the first park until it is closed: an
+// XHTTP stream-one stream the server ended after its noise (END_STREAM, RST_STREAM NO_ERROR), whose upload pipe
+// nobody reads any more.
+type stallingConn struct {
+	net.Conn
+	writes atomic.Int32
+	once   sync.Once
+	closed chan struct{}
+}
+
+func newStallingConn(conn net.Conn) *stallingConn {
+	return &stallingConn{Conn: conn, closed: make(chan struct{})}
+}
+
+func (c *stallingConn) Write(b []byte) (int, error) {
+	if c.writes.Add(1) > 1 {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *stallingConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// TestZeroRTTRefusalWithParkedWrite: the application keeps writing after the 0-RTT flight (an upload, UDP or QUIC
+// through VLESS) and its next Write parks on the refused stream, holding the replay's lock, when Read meets the
+// noise. Read must not wait for that Write forever: it closes the refused connection first, the Write returns,
+// and the conn either goes on over 1-RTT with both writes in order or fails with an error — never hangs.
+func TestZeroRTTRefusalWithParkedWrite(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		replaySafe func([]byte) bool
+		limit      int
+		redialed   bool
+	}{
+		{"replayed", nil, 64 << 10, true},
+		{"not replay-safe", func([]byte) bool { return false }, 64 << 10, false},
+		{"past the replay limit", nil, 8, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			old := ZeroRTTReplayLimit
+			ZeroRTTReplayLimit = c.limit
+			t.Cleanup(func() { ZeroRTTReplayLimit = old })
+			server := newTestServer(t, 0)
+			client := server.client(t)
+			conn, _ := server.dial()
+			first, err := client.HandshakeRedial(conn, server.dial, c.replaySafe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ZeroRTTReplayLimit = 64 << 10
+			echo(t, first, "ticket")
+			ZeroRTTReplayLimit = c.limit
+			first.Close()
+			server.forget()
+			conn, _ = server.dial()
+			stalling := newStallingConn(conn)
+			zero, err := client.HandshakeRedial(stalling, server.dial, c.replaySafe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer zero.Close()
+			if _, err := zero.Write([]byte("first")); err != nil && c.redialed {
+				t.Fatal(err)
+			}
+			parked := make(chan error, 1)
+			go func() {
+				_, err := zero.Write([]byte("second"))
+				parked <- err
+			}()
+			for stalling.writes.Load() < 2 {
+				time.Sleep(time.Millisecond)
+			}
+			read := make(chan error, 1)
+			got := make([]byte, len("firstsecond"))
+			go func() {
+				_, err := io.ReadFull(zero, got)
+				read <- err
+			}()
+			select {
+			case err := <-read:
+				if c.redialed && (err != nil || string(got) != "firstsecond") {
+					t.Fatalf("want the replay of both writes: %q, %v", got, err)
+				}
+				if !c.redialed && err == nil {
+					t.Fatal("want an error, the conn cannot be taken over")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Read waits for the Write parked on the refused connection: the conn hangs")
+			}
+			select {
+			case <-parked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the parked Write never returned")
+			}
+		})
+	}
+}

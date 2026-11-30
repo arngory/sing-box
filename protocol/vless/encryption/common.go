@@ -135,6 +135,9 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 			// neko: the server answered the ticket with noise (expired, past its keys, evicted): with a way to
 			// redial, a 1-RTT handshake on a new connection takes over this conn and what it sent, unseen above
 			if c.zeroRTT != nil {
+				// the refused connection is dead: closed first, a Write parked on it (an upload, the upload pipe
+				// of a stream the server ended) returns and lets go of the replay's lock
+				c.zeroRTT.conn.closeCurrent()
 				if err := c.redial1RTT(); err != nil {
 					return 0, E.Cause(err, "new handshake needed")
 				}

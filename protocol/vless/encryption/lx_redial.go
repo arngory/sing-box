@@ -211,6 +211,12 @@ func (r *rebindConn) current() net.Conn {
 	return r.conn
 }
 
+// closeCurrent closes the connection beneath now, which a refusal left dead, but not the rebindConn: a redial
+// may still put a new one in its place.
+func (r *rebindConn) closeCurrent() {
+	r.current().Close()
+}
+
 // rebind closes the old connection and puts conn in its place.
 func (r *rebindConn) rebind(conn net.Conn) error {
 	r.access.Lock()
