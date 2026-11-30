@@ -1,9 +1,11 @@
 package vless
 
 import (
+	"bytes"
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -126,6 +128,72 @@ func TestNekoVLESSPlainUDPWrite(t *testing.T) {
 		}
 		if string(payload) != want {
 			t.Fatalf("packet %q, want %q", payload, want)
+		}
+	}
+}
+
+// TestNekoVLESSPlainUDPConcurrentWrites: packets written from several goroutines at once (the DNS transport does)
+// arrive whole, each behind its own length.
+func TestNekoVLESSPlainUDPConcurrentWrites(t *testing.T) {
+	const writers, perWriter, size = 8, 200, 300
+	destination := M.ParseSocksaddrHostPort("dns.example", 53)
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	vlessClient, err := vless.NewClient("11111111-2222-3333-4444-555555555555", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packetConn, err := vlessClient.DialEarlyPacketConn(client, destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := newPlainPacketConn(packetConn, destination)
+	var wait sync.WaitGroup
+	for writer := range writers {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			payload := bytes.Repeat([]byte{byte('a' + writer)}, size)
+			for i := range perWriter {
+				if i%2 == 0 {
+					buffer := buf.New()
+					buffer.Write(payload)
+					if conn.WritePacket(buffer, destination) != nil {
+						return
+					}
+				} else if _, err := conn.WriteTo(payload, destination); err != nil {
+					return
+				}
+			}
+		}()
+	}
+	server.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err = vless.ReadRequest(server); err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[byte]int)
+	for range writers * perWriter {
+		var length uint16
+		if err = binary.Read(server, binary.BigEndian, &length); err != nil {
+			t.Fatal(err)
+		}
+		if length != size {
+			t.Fatalf("a packet of %d bytes, want %d: frames interleaved", length, size)
+		}
+		payload := make([]byte, length)
+		if _, err = io.ReadFull(server, payload); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(payload, bytes.Repeat(payload[:1], size)) {
+			t.Fatal("a packet mixes writers: frames interleaved")
+		}
+		seen[payload[0]]++
+	}
+	wait.Wait()
+	for writer := range writers {
+		if seen[byte('a'+writer)] != perWriter {
+			t.Errorf("writer %d: %d packets, want %d", writer, seen[byte('a'+writer)], perWriter)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package vless
 
 import (
 	"net"
+	"sync"
 
 	"github.com/sagernet/sing-vmess/vless"
 	"github.com/sagernet/sing/common"
@@ -17,9 +18,13 @@ var _ N.NetPacketConn = (*plainPacketConn)(nil)
 // turns the address ReadFrom gives into a *net.UDPAddr: a destination by name became an address without host or
 // name, and the answer to the app failed with "unsupported address" (an app's UDP to a host name over REALITY). The
 // packets read here carry the destination as it is, name included (neko).
+//
+// Writes are one at a time (writeAccess): sing-vmess writes a packet's length and its data in two writes without a
+// lock, and the DNS transport writes from several goroutines; frames would interleave.
 type plainPacketConn struct {
 	*vless.PacketConn
 	destination M.Socksaddr
+	writeAccess sync.Mutex
 }
 
 func newPlainPacketConn(conn *vless.PacketConn, destination M.Socksaddr) *plainPacketConn {
@@ -39,7 +44,17 @@ func (c *plainPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 // twice (its request adds one more), and the router never took it before.
 func (c *plainPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	defer buffer.Release()
-	return common.Error(c.PacketConn.Write(buffer.Bytes()))
+	return common.Error(c.Write(buffer.Bytes()))
+}
+
+func (c *plainPacketConn) Write(p []byte) (int, error) {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	return c.PacketConn.Write(p)
+}
+
+func (c *plainPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return c.Write(p)
 }
 
 func (c *plainPacketConn) FrontHeadroom() int {
