@@ -67,6 +67,14 @@ func (t *xhttpTrace) end(err error) {
 	t.stage.End(err)
 }
 
+// retried records how many 429 answers a stream-one raise asked again (neko: replay.go); nothing when none.
+func (t *xhttpTrace) retried(n int) {
+	if t == nil || n == 0 {
+		return
+	}
+	t.stage.Attr("retries_429", strconv.Itoa(n))
+}
+
 // response records the outcome of the round trip that decides the conn.
 func (t *xhttpTrace) response(response *http.Response, err error) {
 	if t == nil {

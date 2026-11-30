@@ -214,13 +214,28 @@ func (c *xmuxClient) noteSuccess() {
 // stays a failure on purpose: headers not arriving in time on a pooled
 // connection is exactly the half-dead peer the breaker exists for.
 func (c *xmuxClient) roundTrip(request *http.Request) (*http.Response, error) {
+	return c.roundTripStatus(request, false)
+}
+
+// roundTripRetrying is roundTrip for a stream-one attempt that asks a 429 again
+// (neko: replay.go): its 429 is neutral — a node past its limits of streams
+// before their UUID (xhttp-a-v1 §9) says "later, on this connection", and a
+// breaker that retired the connection for it would open new ones, what the limit
+// is against. The 429 that ends the retries is noted by the caller; every other
+// mode's 429 fails the stream and counts here (issue #14: a dial → 429 → dial
+// loop without backoff).
+func (c *xmuxClient) roundTripRetrying(request *http.Request) (*http.Response, error) {
+	return c.roundTripStatus(request, true)
+}
+
+func (c *xmuxClient) roundTripStatus(request *http.Request, neutral429 bool) (*http.Response, error) {
 	c.takeRequest()
 	response, err := c.conn.roundTripper().RoundTrip(request)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			c.noteFailure()
 		}
-	} else if response.StatusCode != http.StatusOK {
+	} else if response.StatusCode != http.StatusOK && !(neutral429 && response.StatusCode == http.StatusTooManyRequests) {
 		c.noteFailure()
 	}
 	return response, err

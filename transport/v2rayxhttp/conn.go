@@ -134,7 +134,8 @@ func abortRaise(upload *io.PipeReader, cancel context.CancelFunc, release *xmuxR
 func (c *Client) dialStreamOne(ctx context.Context, sessionID string, xmuxClient *xmuxClient, release *xmuxRelease, trace *xhttpTrace) (net.Conn, error) {
 	_ = sessionID // intentionally unused: stream-one sends no sessionId on the wire
 	pipeReader, pipeWriter := io.Pipe()
-	body := newAdoptedBody(pipeReader)
+	// neko: the body of every attempt starts from the first byte until the response is 200 (replay.go).
+	replay := newUploadReplay(pipeReader, streamOneReplayLimit)
 	// lx: SPEC 072 — the request rides a conn-scoped context under the TRANSPORT
 	// lifetime, not the dial context. http2 binds the whole stream to the request
 	// context, and a dial context is allowed to carry a deadline that outlives
@@ -144,19 +145,74 @@ func (c *Client) dialStreamOne(ctx context.Context, sessionID string, xmuxClient
 	// by parking the dial itself (lx: SPEC 077); conn teardown cancels connCtx
 	// via Close/fail.
 	connCtx, connCancel := context.WithCancel(trace.requestContext(c.transportContext())) // lx: SPEC 139 — the trace, not the dial's cancellation
-	// stream-one carries a body, so it uses the configured upload method (default
-	// POST); the empty sessionID keeps the request on the bare path.
-	request, err := c.newRequest(connCtx, c.meta.uplinkHTTPMethod, "", "", body)
+	request, err := c.newStreamOneRequest(connCtx, replay, replay.first())
 	if err != nil {
+		replay.stop()
 		connCancel()
 		return nil, err
 	}
-	c.applyGRPCHeader(request)
 
 	conn := newStreamConn(pipeReader, pipeWriter, c.serverAddr, release)
 	conn.cancel = connCancel
-	go func() {
-		response, err := xmuxClient.roundTrip(request)
+	conn.stopUpload = replay.stop
+	go c.raiseStreamOne(connCtx, request, replay, conn, xmuxClient, trace)
+	// lx: SPEC 077 — the conn leaves the dial raised or not at all.
+	if err := awaitRaise(ctx, replay.adopted, conn.created, nil, func() error { return conn.readerErr }); err != nil {
+		abortRaise(pipeReader, connCancel, release, err)
+		replay.stop()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// newStreamOneRequest is the request of one stream-one attempt. stream-one carries a body, so it uses the
+// configured upload method (default POST); the empty sessionID keeps the request on the bare path. Each attempt
+// has its own X-Padding, as a new request of an Xray client would. The body is set as is, not behind readCloser:
+// its Close must reach the replay (replay.go).
+func (c *Client) newStreamOneRequest(ctx context.Context, replay *uploadReplay, body *replayBody) (*http.Request, error) {
+	request, err := c.newRequest(ctx, c.meta.uplinkHTTPMethod, "", "", body)
+	if err != nil {
+		return nil, err
+	}
+	request.Body = body
+	request.GetBody = replay.getBody
+	c.applyGRPCHeader(request)
+	return request, nil
+}
+
+// raiseStreamOne runs the round trip of a stream-one conn and binds its response. neko: a 429 (a node of form A
+// past its limits of streams before their UUID, xhttp-a-v1 §9) is asked again after a pause, doubled from
+// streamOneRetryInitial up to streamOneRetryCap, on the same pooled connection (xmuxClient: its transport opens no
+// new connection while the old one lives), for streamOneRetryBudget at most; then, or once the body could not be
+// sent again, the 429 fails the conn like any other status. No other status is asked again.
+func (c *Client) raiseStreamOne(ctx context.Context, request *http.Request, replay *uploadReplay, conn *streamConn, xmuxClient *xmuxClient, trace *xhttpTrace) {
+	deadline := time.Now().Add(streamOneRetryBudget)
+	delay := streamOneRetryInitial
+	retries := 0
+	for {
+		response, err := xmuxClient.roundTripRetrying(request)
+		if err == nil && response.StatusCode == http.StatusTooManyRequests && time.Now().Add(delay).Before(deadline) {
+			if body, ok := replay.next(); ok {
+				response.Body.Close()
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					conn.fail(ctx.Err())
+					return
+				}
+				request, err = c.newStreamOneRequest(ctx, replay, body)
+				if err != nil {
+					conn.fail(err)
+					return
+				}
+				retries++
+				delay = min(delay*2, streamOneRetryCap)
+				continue
+			}
+		}
+		trace.retried(retries)
 		trace.response(response, err) // lx: SPEC 139
 		if err != nil {
 			conn.fail(err)
@@ -164,17 +220,21 @@ func (c *Client) dialStreamOne(ctx context.Context, sessionID string, xmuxClient
 		}
 		if response.StatusCode != http.StatusOK {
 			response.Body.Close()
-			conn.fail(E.New("v2ray-xhttp: unexpected status: ", response.Status))
+			if response.StatusCode == http.StatusTooManyRequests {
+				// the 429 that ends the retries is a failure of the connection, as any other status
+				xmuxClient.noteFailure()
+			}
+			if retries > 0 {
+				conn.fail(E.New("v2ray-xhttp: unexpected status: ", response.Status, " after ", retries, " retries"))
+			} else {
+				conn.fail(E.New("v2ray-xhttp: unexpected status: ", response.Status))
+			}
 			return
 		}
+		replay.commit()
 		conn.setupReader(response.Body, nil)
-	}()
-	// lx: SPEC 077 — the conn leaves the dial raised or not at all.
-	if err := awaitRaise(ctx, body.adopted, conn.created, nil, func() error { return conn.readerErr }); err != nil {
-		abortRaise(pipeReader, connCancel, release, err)
-		return nil, err
+		return
 	}
-	return conn, nil
 }
 
 // dialStreamUp opens a streamed POST for the upload direction and a separate GET
@@ -512,6 +572,8 @@ type streamConn struct {
 	// cancel kills the conn-scoped request context (lx: SPEC 072); set by the
 	// dial, invoked by Close and fail.
 	cancel context.CancelFunc
+	// stopUpload ends stream-one's upload replay (replay.go); nil elsewhere.
+	stopUpload func()
 }
 
 func newStreamConn(reader *io.PipeReader, writer *io.PipeWriter, serverAddr M.Socksaddr, xmux *xmuxRelease) *streamConn {
@@ -559,6 +621,9 @@ func (c *streamConn) setupReader(reader io.ReadCloser, err error) {
 func (c *streamConn) fail(err error) {
 	c.setupReader(nil, err)
 	c.writeDeadline.reader.CloseWithError(err)
+	if c.stopUpload != nil {
+		c.stopUpload()
+	}
 	if c.cancel != nil {
 		c.cancel()
 	}
@@ -609,6 +674,10 @@ func (c *streamConn) Close() error {
 		// live RoundTrip cannot outlive the conn.
 		if c.cancel != nil {
 			c.cancel()
+		}
+		// neko: the upload replay's pump and bodies end with the conn (replay.go).
+		if c.stopUpload != nil {
+			c.stopUpload()
 		}
 		// lx: 059 — release the pooled connection last, once nothing reads it.
 		c.xmux.release()

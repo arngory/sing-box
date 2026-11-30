@@ -3,6 +3,7 @@ package v2rayxhttp
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"io"
 	"net"
 	"net/http"
@@ -225,5 +226,286 @@ func TestHTTP2IdleConnectionClosedByClient(t *testing.T) {
 	defer eventsAccess.Unlock()
 	if !strings.Contains(strings.Join(events, "\n"), "evicted connection") {
 		t.Fatalf("no eviction in the pool's events: %q", events)
+	}
+}
+
+// refusing answers 429 to the first `refuse` streams without reading their body, as a node of form A past its
+// limits does (Go's server then resets the stream with NO_ERROR), and echoes after.
+func refusing(refuse int) func(w http.ResponseWriter, r *http.Request, n int) {
+	return func(w http.ResponseWriter, r *http.Request, n int) {
+		if n <= refuse {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		echoStream(w, r)
+	}
+}
+
+func shortRetries(t *testing.T, budget time.Duration) {
+	setForTest(t, &streamOneRetryInitial, 20*time.Millisecond)
+	setForTest(t, &streamOneRetryCap, 80*time.Millisecond)
+	setForTest(t, &streamOneRetryBudget, budget)
+}
+
+// TestStreamOne429RetriedOnSameConnection: three 429s, then 200. The application's stream goes through, with the
+// bytes it wrote before the 429s came (written at once and while they come), on the one connection the pool has:
+// no new connection, no error.
+func TestStreamOne429RetriedOnSameConnection(t *testing.T) {
+	shortRetries(t, 5*time.Second)
+	server := newH2CServer(t, refusing(3))
+	client := pooledH2CClient(t, server.addr)
+
+	started := time.Now()
+	conn, err := client.DialContext(context.Background())
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	defer conn.Close()
+	first := make([]byte, 3000)
+	rand.Read(first)
+	echoRoundTrip(t, conn, first)
+	elapsed := time.Since(started)
+	echoRoundTrip(t, conn, []byte("after the retries"))
+
+	if got := server.streams.Load(); got != 4 {
+		t.Fatalf("server saw %d streams, want 4 (3 refused, 1 taken)", got)
+	}
+	if connections := server.connections(); len(connections) != 1 || server.opened.Load() != 1 {
+		t.Fatalf("the retries went over %d connection(s) (%d opened), want the one", len(connections), server.opened.Load())
+	}
+	// pauses 20 + 40 + 80 ms
+	if elapsed < 140*time.Millisecond {
+		t.Fatalf("three retries took %s: no pause between them", elapsed)
+	}
+	if fails := client.xmux.clients[0].consecFails.Load(); fails != 0 {
+		t.Fatalf("the 429s counted %d failures against the connection", fails)
+	}
+}
+
+// TestStreamOne429ForeverFailsWithinBudget: a node that keeps answering 429 makes the stream fail once the budget
+// is spent — the application's Read gets the error, it does not hang — and every attempt was on one connection.
+func TestStreamOne429ForeverFailsWithinBudget(t *testing.T) {
+	shortRetries(t, 500*time.Millisecond)
+	server := newH2CServer(t, refusing(1<<30))
+	client := pooledH2CClient(t, server.addr)
+
+	started := time.Now()
+	conn, err := client.DialContext(context.Background())
+	if err == nil {
+		defer conn.Close()
+		conn.Write([]byte("hello"))
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, err = conn.Read(make([]byte, 16))
+	}
+	elapsed := time.Since(started)
+	if err == nil || !strings.Contains(err.Error(), "429") {
+		t.Fatalf("want the 429 to reach the application, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("the 429s held the stream %s, the budget is %s", elapsed, streamOneRetryBudget)
+	}
+	if got := server.streams.Load(); got < 3 {
+		t.Fatalf("server saw %d streams: the 429 was not asked again", got)
+	}
+	if connections := server.connections(); len(connections) != 1 {
+		t.Fatalf("the retries went over %d connections, want the one", len(connections))
+	}
+	// the 429 that ended the retries counts once against the connection, the retried ones not at all
+	if fails := client.xmux.clients[0].consecFails.Load(); fails != 1 {
+		t.Fatalf("the 429s counted %d failures against the connection, want 1", fails)
+	}
+}
+
+// TestStreamOneOtherStatusNotRetried: 400, 404 and 503 fail the stream at once, with one request.
+func TestStreamOneOtherStatusNotRetried(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusNotFound, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			shortRetries(t, 5*time.Second)
+			server := newH2CServer(t, func(w http.ResponseWriter, _ *http.Request, _ int) { w.WriteHeader(status) })
+			client := pooledH2CClient(t, server.addr)
+			conn, err := client.DialContext(context.Background())
+			if err == nil {
+				defer conn.Close()
+				conn.Write([]byte("hello"))
+				conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				_, err = conn.Read(make([]byte, 16))
+			}
+			if err == nil || !strings.Contains(err.Error(), "unexpected status") {
+				t.Fatalf("want the status to reach the application, got %v", err)
+			}
+			time.Sleep(100 * time.Millisecond) // a retry would have come by now
+			if got := server.streams.Load(); got != 1 {
+				t.Fatalf("server saw %d streams, want 1", got)
+			}
+		})
+	}
+}
+
+// TestStreamOne429AfterReplayLimitFails: a body that outgrew streamOneReplayLimit before the response cannot be
+// sent again, so the 429 fails the stream.
+func TestStreamOne429AfterReplayLimitFails(t *testing.T) {
+	shortRetries(t, 5*time.Second)
+	setForTest(t, &streamOneReplayLimit, 1024)
+	server := newH2CServer(t, func(w http.ResponseWriter, r *http.Request, n int) {
+		if n == 1 {
+			io.ReadFull(r.Body, make([]byte, 4096)) // the body past the limit reached the server
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		echoStream(w, r)
+	})
+	client := pooledH2CClient(t, server.addr)
+	conn, err := client.DialContext(context.Background())
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	defer conn.Close()
+	go conn.Write(make([]byte, 8192))
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err = conn.Read(make([]byte, 16))
+	if err == nil || !strings.Contains(err.Error(), "429") {
+		t.Fatalf("want the 429 to reach the application, got %v", err)
+	}
+	if got := server.streams.Load(); got != 1 {
+		t.Fatalf("server saw %d streams, want 1", got)
+	}
+}
+
+// TestUploadReplayBodies: a body waiting for the application's next write returns at once when a new attempt
+// replaces it or the HTTP layer closes it — the application need not write; the new attempt reads the body from its
+// first byte; after the commit nothing is kept, and stop ends the bodies.
+func TestUploadReplayBodies(t *testing.T) {
+	reader, writer := io.Pipe()
+	replay := newUploadReplay(reader, 1024)
+	first := replay.first()
+	go writer.Write([]byte("header"))
+	got := make([]byte, 6)
+	if _, err := io.ReadFull(first, got); err != nil || string(got) != "header" {
+		t.Fatalf("first attempt read %q, %v", got, err)
+	}
+
+	waiting := func(body *replayBody) chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := body.Read(make([]byte, 64))
+			done <- err
+		}()
+		time.Sleep(50 * time.Millisecond) // in its wait
+		return done
+	}
+	stale := waiting(first)
+	second, ok := replay.next()
+	if !ok {
+		t.Fatal("next attempt refused")
+	}
+	select {
+	case err := <-stale:
+		if err != errReplayStale {
+			t.Fatalf("replaced attempt read: %v, want errReplayStale", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the replaced attempt's Read waits for the application's next write")
+	}
+
+	got = make([]byte, 6)
+	if _, err := io.ReadFull(second, got); err != nil || string(got) != "header" {
+		t.Fatalf("second attempt read %q, %v", got, err)
+	}
+	closed := waiting(second)
+	second.Close()
+	select {
+	case err := <-closed:
+		if err != errReplayStale {
+			t.Fatalf("closed attempt read: %v, want errReplayStale", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not wake the attempt's Read")
+	}
+
+	third, _ := replay.next()
+	go writer.Write([]byte("-payload"))
+	got = make([]byte, len("header-payload"))
+	if _, err := io.ReadFull(third, got); err != nil || string(got) != "header-payload" {
+		t.Fatalf("third attempt read %q, %v", got, err)
+	}
+	replay.commit()
+	if _, ok := replay.next(); ok {
+		t.Fatal("a committed body was handed out again")
+	}
+	go writer.Write([]byte("tail"))
+	got = make([]byte, 4)
+	if _, err := io.ReadFull(third, got); err != nil || string(got) != "tail" {
+		t.Fatalf("after commit read %q, %v", got, err)
+	}
+	replay.lock()
+	kept := len(replay.buf)
+	replay.unlock()
+	if kept != 0 {
+		t.Fatalf("%d bytes kept after the commit", kept)
+	}
+	ended := waiting(third)
+	replay.stop()
+	if err := <-ended; err != io.ErrClosedPipe {
+		t.Fatalf("after stop: %v, want ErrClosedPipe", err)
+	}
+	writer.Close()
+}
+
+// TestStreamOne429LeavesNoZombieStream: after a 429 the refused stream must leave the client's connection — its
+// body writer must not stay parked in the upload pipe while the application waits for the answer. With the server's
+// SETTINGS_MAX_CONCURRENT_STREAMS 1, a refused stream that stayed in the connection's streams takes the only slot:
+// the retry then opens a second TCP connection (http2 without StrictMaxConcurrentStreams), and the connection never
+// goes idle.
+func TestStreamOne429LeavesNoZombieStream(t *testing.T) {
+	shortRetries(t, 5*time.Second)
+	setForTest(t, &http2IdleConnTimeout, 500*time.Millisecond)
+	server := newH2CServerStreams(t, 1, refusing(2))
+	client := pooledH2CClient(t, server.addr)
+
+	conn, err := client.DialContext(context.Background())
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	// the application writes its first flight once and then only waits, as a VLESS client before ServerHello
+	echoRoundTrip(t, conn, []byte("vless header and client hello"))
+	if got := server.opened.Load(); got != 1 {
+		t.Fatalf("the retries opened %d connections, want 1: a refused stream stayed in the connection", got)
+	}
+	conn.Close()
+	waitFor(t, 3*time.Second, "the connection idle-closed after its last stream", func() bool { return server.closed.Load() == 1 })
+}
+
+// TestStreamOneRetriedAfterGoAway: a node's GOAWAY whose last stream id is below the stream just opened (its idle
+// timeout racing the client's new stream, xhttp-a-v1 §9) does not fail the stream: http2 asks GetBody for the body
+// again and sends the stream on a new connection, from the first byte, though the application wrote it once and
+// then only waits.
+func TestStreamOneRetriedAfterGoAway(t *testing.T) {
+	addr, connections := goAwayServer(t)
+	client := pooledH2CClient(t, addr)
+	conn, err := client.DialContext(context.Background())
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	defer conn.Close()
+	echoRoundTrip(t, conn, []byte("vless header and client hello"))
+	if got := connections.Load(); got != 2 {
+		t.Fatalf("server saw %d connections, want 2 (the one that went away, the retry's)", got)
+	}
+}
+
+// TestBreaker429OnlyNeutralWhileRetried: a 429 is a failure of the pooled connection everywhere (packet-up,
+// stream-up, the download GET: issue #14's dial → refusal → dial loop must arm the backoff), but for an attempt of
+// stream-one that will be asked again.
+func TestBreaker429OnlyNeutralWhileRetried(t *testing.T) {
+	manager := singleTransportXmux(statusRoundTripper{code: http.StatusTooManyRequests})
+	client, _ := manager.get()
+	request, _ := http.NewRequest(http.MethodGet, "http://example.com/", nil)
+	client.roundTripRetrying(request)
+	if got := client.consecFails.Load(); got != 0 {
+		t.Fatalf("a retried 429 counted %d failures", got)
+	}
+	client.roundTrip(request)
+	if got := client.consecFails.Load(); got != 1 {
+		t.Fatalf("a 429 outside the retries counted %d failures, want 1", got)
 	}
 }
