@@ -992,6 +992,8 @@ type watchdog struct {
 	// watchdog arms again after each (hedge.go silenceCarrier), at most once per carrier and once more
 	unanswered atomic.Int32
 	rotated    atomic.Bool
+	// whether the silence began on a network where a connection had got through: its carrier is not kept then
+	silenceProven atomic.Bool
 }
 
 func (o *Outbound) newWatchdog(destination M.Socksaddr) *watchdog {
@@ -1016,7 +1018,11 @@ func (w *watchdog) onRead() {
 		// only when its packet left before this answer: an answer to the access before it proves nothing
 		if carrier := w.carrier.Swap(-1); carrier >= 0 &&
 			o.wroteSince(w.destination, Carrier(carrier), time.Unix(0, w.reknockAt.Load()), w.generation.Load()) {
-			o.useCarrier(o.ctx, w.destination, Carrier(w.from.Load()), Carrier(carrier), w.generation.Load())
+			kind := creditSave
+			if w.silenceProven.Load() {
+				kind = creditProcess
+			}
+			o.useCarrier(o.ctx, w.destination, Carrier(w.from.Load()), Carrier(carrier), w.generation.Load(), kind)
 		}
 	}
 }
@@ -1053,6 +1059,10 @@ func (w *watchdog) onWrite(p []byte) {
 			w.unanswered.Store(0)
 		}
 		w.rotated.Store(rotate)
+		if w.unanswered.Load() == 0 {
+			// the first re-knock of this silence
+			w.silenceProven.Store(!rotate)
+		}
 		if rotate {
 			w.carrier.Store(int32(carrier))
 		}
@@ -1073,6 +1083,8 @@ func (w *watchdog) onWrite(p []byte) {
 		time.AfterFunc(o.silence, func() {
 			if !w.closed.Load() && w.lastRead.Load() < knockedAt {
 				o.logger.Warn("still no reply from ", w.destination.AddrString(), " after re-knock")
+				// an answer from now on is not this re-knock's
+				w.carrier.Store(-1)
 				// SPA v2: the watchdog arms again for the next silence. Where a connection got through on this
 				// network the carrier in use is knocked over twice (a node restarting is far likelier than a cut
 				// carrier); the second unanswered makes the network unproven again, and the silences after it
@@ -1083,7 +1095,6 @@ func (w *watchdog) onWrite(p []byte) {
 						if !w.rotated.Load() && unanswered >= 2 {
 							o.unprove(w.generation.Load())
 						}
-						w.carrier.Store(-1)
 						w.knocked.Store(false)
 					}
 				}

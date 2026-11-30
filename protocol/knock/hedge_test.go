@@ -756,6 +756,70 @@ func TestKnockSilenceAfterCarrierCut(t *testing.T) {
 	if node.count(CarrierTLS) != 1 || node.count(CarrierTCP) != 0 || o.carrier() != CarrierTLS {
 		t.Fatalf("knocks tls %d tcp %d, carrier %v", node.count(CarrierTLS), node.count(CarrierTCP), o.carrier())
 	}
+	// the silence began on a proven network: the ClientHello is this core's alone (a node that restarted slowly
+	// looks the same) until a dial confirms it
+	memory := o.memory()
+	if _, _, loaded := memory.LoadKnockCarrier(o.memoryKey()); loaded {
+		t.Fatal("a carrier of a silence on a proven network is kept")
+	}
+	// past the settle of a re-knock still under way (the answer may come before it ends), then a new access
+	time.Sleep(time.Second)
+	node.reset()
+	o.forget(context.Background(), M.ParseSocksaddrHostPort("127.0.0.1", 443))
+	// (forget counts the access the test closed as a failed round: the dial waits out its pause first)
+	if took := dialTimed(t, o); took > 2500*time.Millisecond {
+		t.Fatalf("the dial over the carrier in use: %v", took)
+	}
+	if c, _, loaded := memory.LoadKnockCarrier(o.memoryKey()); !loaded || Carrier(c) != CarrierTLS {
+		t.Fatal("the carrier a dial confirmed is not kept")
+	}
+}
+
+// A silence's last re-knock that goes unanswered (the node down for minutes): an answer long after it, once the node
+// is back and a dial opened it over UDP, is not that re-knock's.
+func TestKnockSilenceLateAnswerNotCredited(t *testing.T) {
+	node := newLossyNode(t, CarrierUDP, CarrierTLS, CarrierTCP)
+	destination := udpService(t, node, nil)
+	o, _ := newCachedBox(t, Options{SPAv2: node.options, Silence: badoption.Duration(300 * time.Millisecond)},
+		filepath.Join(t.TempDir(), "cache.db"))
+	hooked(o, node, networkNamed("home"))
+	conn, err := o.ListenPacket(context.Background(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	w := conn.(*silentPacketConn).watchdog
+	untilAnswered(t, conn, destination, 5*time.Second, node)
+	// the node goes down: every re-knock of the silence unanswered, the last one too
+	for c := range node.arrives {
+		node.arrives[c].Store(false)
+	}
+	node.reset()
+	for deadline := time.Now().Add(30 * time.Second); int(w.unanswered.Load()) <= len(o.carriers); {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d unanswered re-knocks; knocks udp %d tls %d tcp %d", w.unanswered.Load(),
+				node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP))
+		}
+		conn.WriteTo([]byte("hello"), destination.UDPAddr())
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Logf("knocks udp %d tls %d tcp %d", node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP))
+	if w.carrier.Load() != -1 {
+		t.Fatalf("the last unanswered re-knock's carrier %v is still pending", Carrier(w.carrier.Load()))
+	}
+	// the node is back; a dial opens it over UDP, then the flow answers
+	for c := range node.arrives {
+		node.arrives[c].Store(true)
+	}
+	o.forget(context.Background(), M.ParseSocksaddrHostPort("127.0.0.1", 443))
+	dialTimed(t, o)
+	untilAnswered(t, conn, destination, 5*time.Second, node)
+	if o.carrier() != CarrierUDP {
+		t.Fatalf("carrier %v after the flow answered", o.carrier())
+	}
+	if _, _, loaded := o.memory().LoadKnockCarrier(o.memoryKey()); loaded {
+		t.Fatal("a carrier is kept where UDP opens the node")
+	}
 }
 
 // failingUDP is a dialer whose datagrams never leave (no route, a socket the system refused).

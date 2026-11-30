@@ -59,6 +59,8 @@ type netSession struct {
 	// proven: a dial got through on this network and none failed since (no hedging then)
 	proven  bool
 	learned Carrier
+	// unsaved: learned is not in the memory (a silence's re-knock on a network once proven gave it, creditProcess)
+	unsaved bool
 	// the first knock on this network and how many went; whether the node opened yet (the log of the first opening)
 	firstKnock time.Time
 	knocks     int
@@ -172,10 +174,24 @@ func (o *Outbound) countKnock(sent time.Time) {
 	o.sessionAccess.Unlock()
 }
 
+// credit is how much a connection through after a knock says of its carrier.
+type credit int
+
+const (
+	// creditSave: a TCP dial, or a silence's re-knock on a network no connection had got through on: kept in the
+	// memory
+	creditSave credit = iota
+	// creditAnswer: a UDP flow's first answer: kept, unless it is the carrier creditProcess gave
+	creditAnswer
+	// creditProcess: a silence's re-knock on a network once proven (the node restarted, most likely, and the
+	// first carrier works): used by this core alone until a dial confirms it
+	creditProcess
+)
+
 // useCarrier: a dial (or a UDP flow's answer) that began on the network of generation got through after a knock over
-// carrier, while from was in use. The carrier is used on this network from now on and kept in the memory; the first
-// carrier is no news to keep. Of a network left since, it says nothing of the one in use.
-func (o *Outbound) useCarrier(ctx context.Context, destination M.Socksaddr, from, carrier Carrier, generation uint64) {
+// carrier, while from was in use. The carrier is used on this network from now on and, as kind says, kept in the
+// memory; the first carrier is no news to keep. Of a network left since, it says nothing of the one in use.
+func (o *Outbound) useCarrier(ctx context.Context, destination M.Socksaddr, from, carrier Carrier, generation uint64, kind credit) {
 	if o.spa2 == nil || generation != o.generation.Load() {
 		return
 	}
@@ -184,11 +200,16 @@ func (o *Outbound) useCarrier(ctx context.Context, destination M.Socksaddr, from
 	}
 	o.sessionAccess.Lock()
 	s := o.sessionLocked()
-	if s.proven && s.learned == carrier {
+	if s.proven && s.learned == carrier && (kind != creditSave || !s.unsaved) {
 		o.sessionAccess.Unlock()
 		return
 	}
 	s.proven, s.learned = true, carrier
+	s.unsaved = kind == creditProcess
+	if s.unsaved {
+		o.sessionAccess.Unlock()
+		return
+	}
 	if key := o.memoryKey(); key != s.key && key != "" {
 		// the network became known after the session began
 		s.key, s.hasStored = key, false
@@ -328,7 +349,7 @@ func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bo
 		if !ok {
 			carrier = from
 		}
-		o.useCarrier(ctx, destination, from, carrier, generation)
+		o.useCarrier(ctx, destination, from, carrier, generation, creditAnswer)
 		o.opened(ctx, carrier, v2, generation)
 	}}
 }

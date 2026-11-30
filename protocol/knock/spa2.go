@@ -500,7 +500,7 @@ func (o *Outbound) dialSPA2Once(ctx context.Context, network string, destination
 		// a UDP dial proves nothing of the knock: the flow's first answer does
 		answer = o.answerFor(ctx, destination, o.knockedV2(ctx, destination))
 	} else {
-		o.useCarrier(ctx, destination, from, opener, generation)
+		o.useCarrier(ctx, destination, from, opener, generation, creditSave)
 	}
 	// a new TCP connection waits its turn to say hello past a burst's first eight, while three to the node have not
 	// heard from it yet (R5, handshakes.go);
