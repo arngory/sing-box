@@ -284,7 +284,11 @@ func (h *vlessDialer) DialContext(ctx context.Context, network string, destinati
 			}
 			return bufio.NewBindPacketConn(packetaddr.NewConn(packetConn, destination), destination), nil
 		} else {
-			return h.client.DialEarlyPacketConn(conn, destination)
+			packetConn, err := h.client.DialEarlyPacketConn(conn, destination)
+			if err != nil {
+				return nil, err
+			}
+			return newPlainPacketConn(packetConn, destination), nil
 		}
 	default:
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
@@ -317,6 +321,10 @@ func (h *vlessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
 		}
 		return packetaddr.NewConn(conn, destination), nil
 	} else {
-		return h.client.DialEarlyPacketConn(conn, destination)
+		packetConn, err := h.client.DialEarlyPacketConn(conn, destination)
+		if err != nil {
+			return nil, err
+		}
+		return newPlainPacketConn(packetConn, destination), nil
 	}
 }

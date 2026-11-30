@@ -1,0 +1,49 @@
+package vless
+
+import (
+	"github.com/sagernet/sing-vmess/vless"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+var _ N.NetPacketConn = (*plainPacketConn)(nil)
+
+// plainPacketConn is VLESS's own UDP (packet_encoding ""): every packet is from the one destination of the request.
+// sing-vmess's PacketConn has no ReadPacket, and the router's copy reads it through sing's ExtendedPacketConn, which
+// turns the address ReadFrom gives into a *net.UDPAddr: a destination by name became an address without host or
+// name, and the answer to the app failed with "unsupported address" (an app's UDP to a host name over REALITY). The
+// packets read here carry the destination as it is, name included (neko).
+type plainPacketConn struct {
+	*vless.PacketConn
+	destination M.Socksaddr
+}
+
+func newPlainPacketConn(conn *vless.PacketConn, destination M.Socksaddr) *plainPacketConn {
+	return &plainPacketConn{PacketConn: conn, destination: destination.Unwrap()}
+}
+
+func (c *plainPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	n, err := c.PacketConn.Read(buffer.FreeBytes())
+	if err != nil {
+		return M.Socksaddr{}, err
+	}
+	buffer.Truncate(buffer.Len() + n)
+	return c.destination, nil
+}
+
+// WritePacket writes as WriteTo does: sing-vmess's own WritePacket puts the length in front of the first packet
+// twice (its request adds one more), and the router never took it before.
+func (c *plainPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	defer buffer.Release()
+	return common.Error(c.PacketConn.Write(buffer.Bytes()))
+}
+
+func (c *plainPacketConn) FrontHeadroom() int {
+	return 0
+}
+
+func (c *plainPacketConn) Upstream() any {
+	return c.PacketConn
+}
