@@ -270,7 +270,7 @@ func awaitStream(t *testing.T, node *fakeUoTNode) {
 func TestNekoUoTReopenAfterIdle(t *testing.T) {
 	node := newFakeUoTNode(t)
 	dialer := &uotDialer{address: node.listener.Addr().String()}
-	conn, err := newReopeningUoTConn(context.Background(), logger.NOP(), uotTestDestination, dialer.dial(uotTestDestination))
+	conn, err := newReopeningUoTConn(context.Background(), logger.NOP(), false, uotTestDestination, dialer.dial(uotTestDestination))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +314,7 @@ func TestNekoUoTReopenSilentStream(t *testing.T) {
 	dialer := &uotDialer{address: node.listener.Addr().String()}
 	var clock atomic.Int64
 	base := time.Now()
-	conn, err := newReopeningUoTConn(context.Background(), logger.NOP(), uotTestDestination, dialer.dial(uotTestDestination))
+	conn, err := newReopeningUoTConn(context.Background(), logger.NOP(), false, uotTestDestination, dialer.dial(uotTestDestination))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +345,7 @@ func TestNekoUoTReopenSilentStream(t *testing.T) {
 func TestNekoUoTNodeGone(t *testing.T) {
 	node := newFakeUoTNode(t)
 	dialer := &uotDialer{address: node.listener.Addr().String()}
-	conn, err := newReopeningUoTConn(context.Background(), logger.NOP(), uotTestDestination, dialer.dial(uotTestDestination))
+	conn, err := newReopeningUoTConn(context.Background(), logger.NOP(), false, uotTestDestination, dialer.dial(uotTestDestination))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +382,7 @@ func TestNekoUoTRefusedStream(t *testing.T) {
 	node := newFakeUoTNode(t)
 	node.endAtOnce.Store(true)
 	dialer := &uotDialer{address: node.listener.Addr().String()}
-	conn, err := newReopeningUoTConn(context.Background(), logger.NOP(), uotTestDestination, dialer.dial(uotTestDestination))
+	conn, err := newReopeningUoTConn(context.Background(), logger.NOP(), false, uotTestDestination, dialer.dial(uotTestDestination))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +407,7 @@ func TestNekoUoTRefusedStream(t *testing.T) {
 func TestNekoUoTCloseWakesRead(t *testing.T) {
 	node := newFakeUoTNode(t)
 	dialer := &uotDialer{address: node.listener.Addr().String()}
-	conn, err := newReopeningUoTConn(context.Background(), logger.NOP(), uotTestDestination, dialer.dial(uotTestDestination))
+	conn, err := newReopeningUoTConn(context.Background(), logger.NOP(), false, uotTestDestination, dialer.dial(uotTestDestination))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,5 +425,64 @@ func TestNekoUoTCloseWakesRead(t *testing.T) {
 	}
 	if err = writeUoT(t, conn, "closed"); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("write after Close: %v", err)
+	}
+}
+
+// failingStream brings data along with its error, then the error alone.
+type failingStream struct {
+	net.Conn
+	data []byte
+	err  error
+}
+
+func (s *failingStream) Read(p []byte) (int, error) {
+	n := copy(p, s.data)
+	s.data = s.data[n:]
+	return n, s.err
+}
+
+// TestNekoUoTBufferAfterError: what the stream brought with its error is read first, then the error, and the
+// buffer goes back to the pool: a socket whose stream ended holds none.
+func TestNekoUoTBufferAfterError(t *testing.T) {
+	stream := &failingStream{data: []byte("last bytes"), err: io.EOF}
+	conn := newBufferedStreamConn(stream)
+	got, err := io.ReadAll(conn)
+	if err != nil || string(got) != "last bytes" {
+		t.Fatalf("read %q, %v", got, err)
+	}
+	if conn.buffer != nil {
+		t.Error("the buffer is kept after the stream ended")
+	}
+	if _, err = conn.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("read after the end: %v", err)
+	}
+}
+
+// TestNekoUoTBadDestinationKeepsStream: a packet to an address the stream cannot carry fails alone; the stream and
+// the socket go on.
+func TestNekoUoTBadDestinationKeepsStream(t *testing.T) {
+	node := newFakeUoTNode(t)
+	dialer := &uotDialer{address: node.listener.Addr().String()}
+	conn, err := newReopeningUoTConn(context.Background(), logger.NOP(), false, uotTestDestination, dialer.dial(uotTestDestination))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	awaitStream(t, node)
+	for _, destination := range []M.Socksaddr{{}, {Fqdn: string(bytes.Repeat([]byte("a"), 256)), Port: 53}} {
+		buffer := buf.New()
+		buffer.WriteString("lost")
+		if err = conn.WritePacket(buffer, destination); err == nil {
+			t.Fatalf("a packet to %q went out", destination)
+		}
+	}
+	if err = writeUoT(t, conn, "still here"); err != nil {
+		t.Fatal(err)
+	}
+	if read := awaitRead(t, readUoTAsync(conn)); read.err != nil || read.payload != "still here" {
+		t.Fatalf("read %q, %v", read.payload, read.err)
+	}
+	if dials := dialer.dials.Load(); dials != 1 {
+		t.Errorf("%d streams opened, want 1", dials)
 	}
 }

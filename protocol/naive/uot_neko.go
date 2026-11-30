@@ -1,7 +1,6 @@
 package naive
 
 import (
-	stdbufio "bufio"
 	"context"
 	"errors"
 	"net"
@@ -39,18 +38,54 @@ const (
 )
 
 // bufferedStreamConn reads its stream through a buffer; writes go to the stream as they are. Its reader is never
-// replaced by the one under it (ReaderReplaceable): what the buffer holds would be lost.
+// replaced by the one under it (ReaderReplaceable): what the buffer holds would be lost. The buffer comes from sing's
+// pool on the first read and goes back once the stream failed: only the goroutine that reads touches it, so a Close
+// from another one cannot pull it from under a read, and a socket whose stream ended holds none.
 type bufferedStreamConn struct {
 	net.Conn
-	reader *stdbufio.Reader
+	buffer *buf.Buffer
+	// err: what the stream said along with the last bytes it brought, told once they are read
+	err error
 }
 
 func newBufferedStreamConn(conn net.Conn) *bufferedStreamConn {
-	return &bufferedStreamConn{Conn: conn, reader: stdbufio.NewReaderSize(conn, uotReadBufferSize)}
+	return &bufferedStreamConn{Conn: conn}
 }
 
 func (c *bufferedStreamConn) Read(p []byte) (int, error) {
-	return c.reader.Read(p)
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if c.buffer == nil || c.buffer.IsEmpty() {
+		if c.err != nil {
+			return 0, c.release()
+		}
+		if c.buffer == nil {
+			c.buffer = buf.NewSize(uotReadBufferSize)
+		}
+		c.buffer.Reset()
+		n, err := c.buffer.ReadOnceFrom(c.Conn)
+		if n == 0 {
+			if err == nil {
+				return 0, nil
+			}
+			c.err = err
+			return 0, c.release()
+		}
+		c.err = err
+	}
+	n := copy(p, c.buffer.Bytes())
+	c.buffer.Advance(n)
+	return n, nil
+}
+
+// release gives the buffer back after the stream failed, and says how.
+func (c *bufferedStreamConn) release() error {
+	if c.buffer != nil {
+		c.buffer.Release()
+		c.buffer = nil
+	}
+	return c.err
 }
 
 func (c *bufferedStreamConn) Upstream() any {
@@ -87,10 +122,12 @@ type reopeningUoTConn struct {
 	logger      logger.ContextLogger
 	dial        func() (*uot.Conn, error)
 	destination M.Socksaddr
-	minAge      time.Duration
-	now         func() time.Time
-	localAddr   net.Addr
-	remoteAddr  net.Addr
+	// isConnect: the stream carries no address per packet (DialContext)
+	isConnect  bool
+	minAge     time.Duration
+	now        func() time.Time
+	localAddr  net.Addr
+	remoteAddr net.Addr
 
 	// dialAccess: one new stream at a time
 	dialAccess sync.Mutex
@@ -106,7 +143,7 @@ type reopeningUoTConn struct {
 }
 
 // newReopeningUoTConn opens the first stream now, as uot.Client does.
-func newReopeningUoTConn(ctx context.Context, logger logger.ContextLogger, destination M.Socksaddr, dial func() (*uot.Conn, error)) (*reopeningUoTConn, error) {
+func newReopeningUoTConn(ctx context.Context, logger logger.ContextLogger, isConnect bool, destination M.Socksaddr, dial func() (*uot.Conn, error)) (*reopeningUoTConn, error) {
 	conn, err := dial()
 	if err != nil {
 		return nil, err
@@ -116,6 +153,7 @@ func newReopeningUoTConn(ctx context.Context, logger logger.ContextLogger, desti
 		logger:      logger,
 		dial:        dial,
 		destination: destination,
+		isConnect:   isConnect,
 		minAge:      uotReopenMinAge,
 		now:         time.Now,
 		localAddr:   conn.LocalAddr(),
@@ -325,7 +363,23 @@ func (c *reopeningUoTConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// checkDestination refuses an address the stream cannot carry before it is written: such a write fails on any
+// stream, and its error must not pass for the end of a stream (writeFailed).
+func (c *reopeningUoTConn) checkDestination(destination M.Socksaddr) error {
+	if c.isConnect {
+		return nil
+	}
+	if !destination.IsValid() || len(destination.Fqdn) > 255 {
+		return E.New("UoT: no address to write the packet to: ", destination)
+	}
+	return nil
+}
+
 func (c *reopeningUoTConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	if err := c.checkDestination(destination); err != nil {
+		buffer.Release()
+		return err
+	}
 	// held across a failed write: uot.Conn releases the buffer either way, and a second try needs it
 	buffer.IncRef()
 	defer func() {
@@ -348,6 +402,9 @@ func (c *reopeningUoTConn) WritePacket(buffer *buf.Buffer, destination M.Socksad
 }
 
 func (c *reopeningUoTConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if err := c.checkDestination(M.SocksaddrFromNet(addr)); err != nil {
+		return 0, err
+	}
 	for attempt := 0; ; attempt++ {
 		s, err := c.writeStream()
 		if err != nil {

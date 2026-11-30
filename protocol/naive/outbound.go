@@ -424,7 +424,7 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 // uotPacketConn is uot.Client's socket over naive streams that it reopens after the node ended one (neko,
 // uot_neko.go): each stream read through a buffer (naiveDialer).
 func (h *Outbound) uotPacketConn(ctx context.Context, isConnect bool, destination M.Socksaddr) (*reopeningUoTConn, error) {
-	return newReopeningUoTConn(ctx, h.logger, destination, func() (*uot.Conn, error) {
+	return newReopeningUoTConn(ctx, h.logger, isConnect, destination, func() (*uot.Conn, error) {
 		streamConn, err := h.uotClient.Dialer.DialContext(ctx, N.NetworkTCP, uot.RequestDestination(h.uotClient.Version))
 		if err != nil {
 			return nil, err
