@@ -114,8 +114,9 @@ type step struct {
 type target struct {
 	access    sync.Mutex
 	lastKnock time.Time
-	// the last knock over each SPA v2 carrier (reknock)
-	lastByCarrier [3]time.Time
+	// the last knock over each SPA v2 carrier (reknock), and the network it went on (overAt)
+	lastByCarrier       [3]time.Time
+	byCarrierGeneration [3]uint64
 	// when the last knock was sent (lastKnock is when it ended, the settle after it included), its carrier and
 	// network (hedge.go)
 	lastSent       time.Time
@@ -143,6 +144,15 @@ type target struct {
 	passedAt time.Time
 	// the knock of a v3 half that failed, its round not yet counted (forgetBefore, endRound)
 	pendingRound time.Time
+}
+
+// overAt is when the last knock over carrier on the network of generation ended (zero: none on it); t.access is
+// held. Another carrier's knock on this network does not make an older one over this carrier this network's.
+func (t *target) overAt(carrier Carrier, generation uint64) time.Time {
+	if t.byCarrierGeneration[carrier] != generation {
+		return time.Time{}
+	}
+	return t.lastByCarrier[carrier]
 }
 
 // roundBook holds the failed rounds of knocks to each address for all the knock outbounds of a box: the node's quota
@@ -828,7 +838,7 @@ func (o *Outbound) carrier() Carrier {
 // breaks many dials at once sends one packet, not one per dial.
 func (o *Outbound) reknock(ctx context.Context, destination M.Socksaddr, attempt time.Time, carrier Carrier, send func(context.Context, M.Socksaddr) error) (bool, error) {
 	return o.knockOnce(ctx, destination, func(t *target, _ bool) bool {
-		return t.lastByCarrier[carrier].After(attempt)
+		return t.overAt(carrier, o.generation.Load()).After(attempt)
 	}, carrier, send, false)
 }
 
@@ -874,6 +884,7 @@ func (o *Outbound) knockOnce(ctx context.Context, destination M.Socksaddr, fresh
 				// a network change during the knock leaves it stale
 				t.lastKnock = time.Now()
 				t.lastByCarrier[carrier] = t.lastKnock
+				t.byCarrierGeneration[carrier] = generation
 				t.generation = generation
 				if o.spa2 != nil {
 					o.scheduleRenewal(t, destination)

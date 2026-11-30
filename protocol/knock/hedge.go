@@ -453,7 +453,7 @@ func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, curre
 			knockCtx, cancel := context.WithTimeout(ctx, spa2TCPTimeout+time.Second)
 			stopKnock := context.AfterFunc(o.ctx, cancel)
 			o.knockOnce(knockCtx, destination, func(t *target, _ bool) bool {
-				return t.lastByCarrier[carrier].After(fresh)
+				return t.overAt(carrier, generation).After(fresh)
 			}, carrier, func(ctx context.Context, destination M.Socksaddr) error {
 				return o.sendSPA2Over(ctx, destination, carrier)
 			}, false)
@@ -559,10 +559,7 @@ func (o *Outbound) knockedOver(destination M.Socksaddr, carrier Carrier) time.Ti
 	t := o.target(destination.AddrString())
 	t.access.Lock()
 	defer t.access.Unlock()
-	if t.generation != o.generation.Load() {
-		return time.Time{}
-	}
-	return t.lastByCarrier[carrier]
+	return t.overAt(carrier, o.generation.Load())
 }
 
 // lastSent is when the last knock at destination on this network was sent (zero: none).
@@ -676,7 +673,7 @@ func (o *Outbound) dialHedged(ctx context.Context, network string, destination M
 // caller's ctx, not the dial's: when another dial connects first, a knock parallel dials wait for still ends.
 func (o *Outbound) hedge(ctx, dialCtx context.Context, network string, destination M.Socksaddr, base, attempt time.Time, carrier Carrier) dialResult {
 	knocked, err := o.knockOnce(ctx, destination, func(t *target, _ bool) bool {
-		return t.lastByCarrier[carrier].After(base)
+		return t.overAt(carrier, o.generation.Load()).After(base)
 	}, carrier, func(ctx context.Context, destination M.Socksaddr) error {
 		return o.sendSPA2Over(ctx, destination, carrier)
 	}, false)
@@ -686,7 +683,7 @@ func (o *Outbound) hedge(ctx, dialCtx context.Context, network string, destinati
 	if !knocked {
 		t := o.target(destination.AddrString())
 		t.access.Lock()
-		before := t.lastByCarrier[carrier].Before(attempt)
+		before := t.overAt(carrier, o.generation.Load()).Before(attempt)
 		t.access.Unlock()
 		if before {
 			return dialResult{err: errHedgeSkipped}

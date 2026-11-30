@@ -1260,3 +1260,45 @@ func udpFlowHedgesShared(t *testing.T, after time.Duration) {
 		t.Fatalf("knocks udp %d tls %d tcp %d for two flows, want 1, 1, 1", udp, tls, tcp)
 	}
 }
+
+// knockNow knocks over carrier at once, whatever went before.
+func knockNow(t *testing.T, o *Outbound, destination M.Socksaddr, carrier Carrier) {
+	t.Helper()
+	if _, err := o.knockOnce(context.Background(), destination, func(*target, bool) bool { return false }, carrier,
+		func(ctx context.Context, destination M.Socksaddr) error {
+			return o.sendSPA2Over(ctx, destination, carrier)
+		},
+		false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Knocks over a carrier on the network before are not this network's: a flow on a knock over the ClientHello here
+// (the carrier the memory gave, its dial failed), its carrier UDP again, still hedges over bare TCP, which opens.
+func TestKnockUDPFlowHedgesAfterNetworkChange(t *testing.T) {
+	node := newLossyNode(t)
+	destination := udpService(t, node, nil)
+	o := newBox(t, Options{SPAv2: node.options})
+	hooked(o, node, networkNamed("home"))
+	// the network before: every carrier knocked over, nothing opened
+	for _, c := range []Carrier{CarrierUDP, CarrierTLS, CarrierTCP} {
+		knockNow(t, o, destination, c)
+	}
+	o.InterfaceUpdated(context.Background())
+	node.arrives[CarrierTCP].Store(true)
+	knockNow(t, o, destination, CarrierTLS)
+	if o.carrier() != CarrierUDP {
+		t.Fatalf("carrier %v", o.carrier())
+	}
+	conn, err := o.ListenPacket(context.Background(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	took, ok := firstAnswer(conn, destination, 6*time.Second)
+	t.Logf("first answer after %v; knocks udp %d tls %d tcp %d", took.Round(10*time.Millisecond),
+		node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP))
+	if !ok || took > 4*time.Second {
+		t.Fatalf("first answer after %v (%v)", took, ok)
+	}
+}
