@@ -30,9 +30,11 @@ type Options struct {
 	// Android VpnService protect socket, "" off
 	ProtectPath string
 	// Control, nil off: every socket the client sends its queries from (to the resolvers, UDP: it opens no other
-	// upstream socket), before it is connected or bound, after ProtectPath's protect, as a net.Dialer's or
-	// net.ListenConfig's Control. The core binds them to the uplink with it, as its own dialer's sockets are
-	// (auto_detect_interface, bind_interface, routing_mark): its own TUN would otherwise take them back in.
+	// upstream socket), before it is connected or bound, after ProtectPath's protect, as a net.Dialer's Control. Its
+	// address is the resolver the socket sends to: a connected socket's own; the session's unconnected sockets send to
+	// all of its resolvers and get the first active one's. The core binds them to the uplink with it, as its own
+	// dialer's sockets are (auto_detect_interface, bind_interface, routing_mark): its own TUN would otherwise take them
+	// back in.
 	Control func(network, address string, c syscall.RawConn) error
 	// Tagger tags every query with the device's tag (dnsauth for masterdns, raycontrol
 	// docs/spec/dnsauth-masterdns.md §2): HMAC-SHA256(K, "dnsauth1" || uint32_be(epoch) || nonce || frame)[:8];

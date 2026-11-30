@@ -28,12 +28,18 @@ import (
 // VpnService host can keep it outside the tunnel. Then the embedding program's
 // own hook (SetSocketControl, neko) has the socket. Otherwise it does nothing.
 func (c *Client) protectControl(network, address string, rc syscall.RawConn) error {
+	return c.upstreamControl(network, address, address, rc)
+}
+
+// upstreamControl protects the socket, then gives it to the embedding program's
+// hook with remote, the resolver it is for.
+func (c *Client) upstreamControl(network, address, remote string, rc syscall.RawConn) error {
 	if err := c.protectFD(network, address, rc); err != nil {
 		return err
 	}
 	if c.socketControl != nil {
-		if err := c.socketControl(network, address, rc); err != nil {
-			return fmt.Errorf("upstream socket %s %s: %w", network, address, err)
+		if err := c.socketControl(network, remote, rc); err != nil {
+			return fmt.Errorf("upstream socket %s %s: %w", network, remote, err)
 		}
 	}
 	return nil
@@ -41,10 +47,29 @@ func (c *Client) protectControl(network, address string, rc syscall.RawConn) err
 
 // SetSocketControl gives every upstream socket of the client to control before
 // it is connected or bound, after the protect server's protect (neko addition):
-// the embedding program binds them to the uplink as its own sockets are. The
-// app-facing local sockets do not get it. nil: none.
+// the embedding program binds them to the uplink as its own sockets are. Its
+// address is the resolver the socket sends to; the session's unconnected
+// sockets, which send to all of its resolvers, get the first active one's
+// (sessionResolver). The app-facing local sockets do not get it. nil: none.
 func (c *Client) SetSocketControl(control func(network, address string, rc syscall.RawConn) error) {
 	c.socketControl = control
+}
+
+// sessionResolver is the address the session's unconnected sockets are bound
+// for (neko): the first active resolver's, as an interface is picked by where
+// a socket sends (a resolver reached by another interface than the default
+// one, on the LAN or a bridge). One for all: resolvers reached by different
+// interfaces are not. "" before any is active.
+func (c *Client) sessionResolver() string {
+	if c.balancer == nil {
+		return ""
+	}
+	for _, conn := range c.balancer.ActiveConnections() {
+		if conn.ResolverLabel != "" {
+			return conn.ResolverLabel
+		}
+	}
+	return ""
 }
 
 // protectFD hands the socket to the FD_CONTROL_UNIX_SOCKET protect server, if set.
@@ -84,7 +109,13 @@ func (c *Client) dialUDPResolver(ctx context.Context, resolverLabel string) (*ne
 // listenUDPProtected opens an unconnected UDP socket used to exchange tunnel
 // datagrams with upstream resolvers.
 func (c *Client) listenUDPProtected(ctx context.Context, address string) (*net.UDPConn, error) {
-	lc := net.ListenConfig{Control: c.protectControl}
+	remote := c.sessionResolver()
+	if remote == "" {
+		remote = address
+	}
+	lc := net.ListenConfig{Control: func(network, address string, rc syscall.RawConn) error {
+		return c.upstreamControl(network, address, remote, rc)
+	}}
 	packetConn, err := lc.ListenPacket(ctx, "udp", address)
 	if err != nil {
 		return nil, err

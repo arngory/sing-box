@@ -18,8 +18,8 @@ const nekoMark = 0x28
 
 // neko: every socket the client sends from goes to Control, those of its session's data too, not only the probes':
 // a whole session, its data echoed both ways, through a resolver that reads each query's TOS, which only Control
-// sets. Both kinds come to Control: the resolver's connected sockets (its address) and the session's unconnected
-// ones (bound to port 0).
+// sets. Control has each socket with the resolver's address, the session's unconnected sockets too (the core picks
+// the interface by it: a resolver on a bridge or a LAN of another interface than the default one).
 func TestNekoControlEverySocket(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -28,20 +28,15 @@ func TestNekoControlEverySocket(t *testing.T) {
 	resolver := nekoTOSResolver(t, ctx, server, &marked, &unmarked)
 
 	var (
-		access  sync.Mutex
-		dialed  int // connected to the resolver
-		bound   int // unconnected, to port 0
-		strange []string
+		access    sync.Mutex
+		sockets   int
+		addresses []string
 	)
 	control := func(network, address string, rc syscall.RawConn) error {
 		access.Lock()
-		switch _, port, _ := net.SplitHostPort(address); {
-		case address == resolver:
-			dialed++
-		case port == "0":
-			bound++
-		default:
-			strange = append(strange, network+" "+address)
+		sockets++
+		if address != resolver {
+			addresses = append(addresses, network+" "+address)
 		}
 		access.Unlock()
 		var err error
@@ -87,8 +82,8 @@ func TestNekoControlEverySocket(t *testing.T) {
 
 	access.Lock()
 	defer access.Unlock()
-	if dialed == 0 || bound == 0 || len(strange) > 0 {
-		t.Fatalf("Control had %d sockets to the resolver, %d unconnected, others %q", dialed, bound, strange)
+	if sockets == 0 || len(addresses) > 0 {
+		t.Fatalf("Control had %d sockets, for addresses other than the resolver's %q", sockets, addresses)
 	}
 	if n := unmarked.Load(); n != 0 {
 		t.Fatalf("%d queries (of %d) from sockets Control did not have", n, n+marked.Load())
