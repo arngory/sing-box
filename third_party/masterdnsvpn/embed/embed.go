@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 
 	"masterdnsvpn-go/internal/client"
 	"masterdnsvpn-go/internal/config"
@@ -28,6 +29,11 @@ type Options struct {
 	Conns <-chan net.Conn
 	// Android VpnService protect socket, "" off
 	ProtectPath string
+	// Control, nil off: every socket the client sends its queries from (to the resolvers, UDP: it opens no other
+	// upstream socket), before it is connected or bound, after ProtectPath's protect, as a net.Dialer's or
+	// net.ListenConfig's Control. The core binds them to the uplink with it, as its own dialer's sockets are
+	// (auto_detect_interface, bind_interface, routing_mark): its own TUN would otherwise take them back in.
+	Control func(network, address string, c syscall.RawConn) error
 	// Tagger tags every query with the device's tag (dnsauth for masterdns, raycontrol
 	// docs/spec/dnsauth-masterdns.md §2): HMAC-SHA256(K, "dnsauth1" || uint32_be(epoch) || nonce || frame)[:8];
 	// nil: untagged. Needs DATA_ENCRYPTION_METHOD 3-5.
@@ -74,6 +80,9 @@ func Run(ctx context.Context, options Options) error {
 	app, err := client.BootstrapLoadedConfig(cfg, "")
 	if err != nil {
 		return err
+	}
+	if options.Control != nil {
+		app.SetSocketControl(options.Control)
 	}
 	if options.Tagger != nil {
 		if err := app.SetQueryTagger(options.Tagger); err != nil {

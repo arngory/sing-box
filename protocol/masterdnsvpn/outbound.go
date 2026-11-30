@@ -12,6 +12,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -39,6 +40,7 @@ type Outbound struct {
 	ctx     context.Context
 	logger  logger.ContextLogger
 	options embed.Options
+	dialer  *dialer.DefaultDialer
 	tcpMode bool
 	conns   chan net.Conn
 
@@ -109,11 +111,24 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
+	// The client's sockets are its own, not the core's dialer's: they get the dialer's binding (embed.Options.Control,
+	// UDPListenerControl at Start) to the uplink, which keeps them off the core's own TUN as auto_detect_interface
+	// does the dialer's, and bind_interface, routing_mark, the platform's protect. protect_path stays the client's own
+	// (FD_CONTROL_UNIX_SOCKET, which checks the protect server's answer), not twice. Fragments as a resolver's
+	// queries, as the direct outbound's and the DNS transports' (udp_fragment overrides).
+	dialerOptions := options.DialerOptions
+	dialerOptions.ProtectPath = ""
+	dialerOptions.UDPFragmentDefault = true
+	uplink, err := dialer.NewDefault(ctx, dialerOptions)
+	if err != nil {
+		return nil, err
+	}
 	conns := make(chan net.Conn)
 	return &Outbound{
 		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeMasterDNSVPN, tag, []string{N.NetworkTCP}, options.DialerOptions),
 		ctx:     ctx,
 		logger:  logger,
+		dialer:  uplink,
 		tcpMode: mode == "TCP",
 		conns:   conns,
 		options: embed.Options{
@@ -131,6 +146,8 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	// at Start: tun.auto_redirect's output mark, which takes the binding's place, is known by now
+	h.options.Control, _ = h.dialer.UDPListenerControl()
 	ctx, cancel := context.WithCancel(h.ctx)
 	done := make(chan struct{})
 	h.access.Lock()

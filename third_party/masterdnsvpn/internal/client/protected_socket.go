@@ -7,7 +7,8 @@
 // Package client provides the core logic for the MasterDnsVPN client.
 // This file (protected_socket.go) creates the upstream UDP sockets and, when
 // FD_CONTROL_UNIX_SOCKET is set, passes each new socket fd to an Android
-// VpnService protect server before the socket is connected or bound.
+// VpnService protect server before the socket is connected or bound; then to
+// the embedding program's hook, if it set one (neko: SetSocketControl).
 // ==============================================================================
 
 package client
@@ -24,8 +25,30 @@ import (
 // protectControl is the net.Dialer / net.ListenConfig Control hook for every
 // upstream UDP socket. When FD_CONTROL_UNIX_SOCKET is set it hands the new
 // socket fd to the protect server before connect/bind, so an Android
-// VpnService host can keep it outside the tunnel. Otherwise it does nothing.
+// VpnService host can keep it outside the tunnel. Then the embedding program's
+// own hook (SetSocketControl, neko) has the socket. Otherwise it does nothing.
 func (c *Client) protectControl(network, address string, rc syscall.RawConn) error {
+	if err := c.protectFD(network, address, rc); err != nil {
+		return err
+	}
+	if c.socketControl != nil {
+		if err := c.socketControl(network, address, rc); err != nil {
+			return fmt.Errorf("upstream socket %s %s: %w", network, address, err)
+		}
+	}
+	return nil
+}
+
+// SetSocketControl gives every upstream socket of the client to control before
+// it is connected or bound, after the protect server's protect (neko addition):
+// the embedding program binds them to the uplink as its own sockets are. The
+// app-facing local sockets do not get it. nil: none.
+func (c *Client) SetSocketControl(control func(network, address string, rc syscall.RawConn) error) {
+	c.socketControl = control
+}
+
+// protectFD hands the socket to the FD_CONTROL_UNIX_SOCKET protect server, if set.
+func (c *Client) protectFD(network, address string, rc syscall.RawConn) error {
 	path := c.cfg.FDControlUnixSocket
 	if path == "" {
 		return nil

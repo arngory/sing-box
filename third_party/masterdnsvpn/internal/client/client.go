@@ -16,6 +16,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"masterdnsvpn-go/internal/arq"
@@ -113,7 +114,9 @@ type Client struct {
 	tcpListener *TCPListener
 	// neko: when set, the proxy listener comes from the embedding program instead of a port
 	listenerFactory func() (net.Listener, error)
-	dnsListener     *DNSListener
+	// neko: the embedding program's hook on every upstream socket (SetSocketControl)
+	socketControl func(network, address string, rc syscall.RawConn) error
+	dnsListener   *DNSListener
 
 	// Stream Management
 	streamsMu             sync.RWMutex
