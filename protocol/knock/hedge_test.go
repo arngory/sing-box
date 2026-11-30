@@ -757,21 +757,65 @@ func TestKnockSilenceAfterCarrierCut(t *testing.T) {
 		t.Fatalf("knocks tls %d tcp %d, carrier %v", node.count(CarrierTLS), node.count(CarrierTCP), o.carrier())
 	}
 	// the silence began on a proven network: the ClientHello is this core's alone (a node that restarted slowly
-	// looks the same) until a dial confirms it
+	// looks the same), and a dial over it confirms nothing of UDP, on the fresh knock or after a new one
 	memory := o.memory()
 	if _, _, loaded := memory.LoadKnockCarrier(o.memoryKey()); loaded {
 		t.Fatal("a carrier of a silence on a proven network is kept")
 	}
-	// past the settle of a re-knock still under way (the answer may come before it ends), then a new access
+	// past the settle of a re-knock still under way (the answer may come before it ends)
 	time.Sleep(time.Second)
+	if took := dialTimed(t, o); took > time.Second {
+		t.Fatalf("a dial on the fresh knock: %v", took)
+	}
+	if _, _, loaded := memory.LoadKnockCarrier(o.memoryKey()); loaded {
+		t.Fatal("a dial on the fresh knock kept the silence's carrier")
+	}
 	node.reset()
 	o.forget(context.Background(), M.ParseSocksaddrHostPort("127.0.0.1", 443))
 	// (forget counts the access the test closed as a failed round: the dial waits out its pause first)
 	if took := dialTimed(t, o); took > 2500*time.Millisecond {
 		t.Fatalf("the dial over the carrier in use: %v", took)
 	}
-	if c, _, loaded := memory.LoadKnockCarrier(o.memoryKey()); !loaded || Carrier(c) != CarrierTLS {
-		t.Fatal("the carrier a dial confirmed is not kept")
+	if _, _, loaded := memory.LoadKnockCarrier(o.memoryKey()); loaded || o.carrier() != CarrierTLS {
+		t.Fatalf("a dial knocking over the silence's carrier alone: kept %v, carrier %v", loaded, o.carrier())
+	}
+}
+
+// A carrier a silence found on a proven network is kept once a dial's hedge finds it again: the next core starts
+// over UDP, cut, and the ClientHello beside it opens the node.
+func TestKnockSilenceCarrierKeptByHedge(t *testing.T) {
+	node := newLossyNode(t, CarrierUDP, CarrierTLS)
+	destination := udpService(t, node, nil)
+	path := filepath.Join(t.TempDir(), "cache.db")
+	network := networkNamed("home")
+	o, instance := newCachedBox(t, Options{SPAv2: node.options, Silence: badoption.Duration(300 * time.Millisecond)}, path)
+	hooked(o, node, network)
+	conn, err := o.ListenPacket(context.Background(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	untilAnswered(t, conn, destination, 5*time.Second, node)
+	node.arrives[CarrierUDP].Store(false)
+	node.reset()
+	untilAnswered(t, conn, destination, 15*time.Second, node)
+	conn.Close()
+	if o.carrier() != CarrierTLS {
+		t.Fatalf("carrier %v", o.carrier())
+	}
+	time.Sleep(time.Second)
+	instance.Close()
+	// a new core: nothing kept, UDP first, the ClientHello beside it
+	node.reset()
+	o, _ = newCachedBox(t, Options{SPAv2: node.options}, path)
+	hooked(o, node, network)
+	if _, _, loaded := o.memory().LoadKnockCarrier(o.memoryKey()); loaded {
+		t.Fatal("the silence's carrier was kept")
+	}
+	if took := dialTimed(t, o); took > 2500*time.Millisecond {
+		t.Fatalf("the first dial of the new core: %v", took)
+	}
+	if c, _, loaded := o.memory().LoadKnockCarrier(o.memoryKey()); !loaded || Carrier(c) != CarrierTLS {
+		t.Fatal("the carrier the hedge found is not kept")
 	}
 }
 

@@ -179,12 +179,14 @@ type credit int
 
 const (
 	// creditSave: a TCP dial, or a silence's re-knock on a network no connection had got through on: kept in the
-	// memory
+	// memory. A dial over a carrier creditProcess gave, which no hedge or fallback moved, does not keep it: such a
+	// dial knocks over it alone, or not at all on a fresh knock, and tells nothing of the first carrier
 	creditSave credit = iota
 	// creditAnswer: a UDP flow's first answer: kept, unless it is the carrier creditProcess gave
 	creditAnswer
 	// creditProcess: a silence's re-knock on a network once proven (the node restarted, most likely, and the
-	// first carrier works): used by this core alone until a dial confirms it
+	// first carrier works): used by this core alone, until the network changes or the core restarts, unless a
+	// dial's hedge or fallback finds it again
 	creditProcess
 )
 
@@ -200,7 +202,7 @@ func (o *Outbound) useCarrier(ctx context.Context, destination M.Socksaddr, from
 	}
 	o.sessionAccess.Lock()
 	s := o.sessionLocked()
-	if s.proven && s.learned == carrier && (kind != creditSave || !s.unsaved) {
+	if s.proven && s.learned == carrier && (kind != creditSave || !s.unsaved || from == carrier) {
 		o.sessionAccess.Unlock()
 		return
 	}
