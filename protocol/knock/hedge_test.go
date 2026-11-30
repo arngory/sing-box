@@ -2,6 +2,7 @@ package knock
 
 import (
 	"context"
+	stdtls "crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -47,6 +48,8 @@ type lossyNode struct {
 	access sync.Mutex
 	opened chan struct{}
 	isOpen bool
+	// the last ClientHello carrier that came
+	lastTLS atomic.Pointer[[]byte]
 	// the dials to the service, and how long one waits for its SYN to be answered (5 s: C.TCPConnectTimeout)
 	dials   atomic.Int32
 	timeout time.Duration
@@ -116,6 +119,7 @@ func newLossyNode(t *testing.T, arrives ...Carrier) *lossyNode {
 				conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 				data, _ := io.ReadAll(io.LimitReader(conn, 4096))
 				if packet, ok := fromTLSCarrier(data); ok {
+					node.lastTLS.Store(&data)
 					knocked(CarrierTLS, packet)
 				} else if len(data) > 0 {
 					knocked(CarrierTCP, data)
@@ -1125,5 +1129,96 @@ func TestKnockHedgeUDPFlowsParallel(t *testing.T) {
 	}
 	if udp != 1 || tls > 1 || tcp > 1 {
 		t.Errorf("knocks udp %d tls %d tcp %d: one knock, and at most one more per carrier, for 20 flows", udp, tls, tcp)
+	}
+}
+
+// serverNameOf is the server name of a ClientHello record, as crypto/tls reads it.
+func serverNameOf(t *testing.T, record []byte) string {
+	t.Helper()
+	client, server := net.Pipe()
+	defer client.Close()
+	hello := make(chan string, 1)
+	go func() {
+		stdtls.Server(server, &stdtls.Config{GetConfigForClient: func(info *stdtls.ClientHelloInfo) (*stdtls.Config, error) {
+			hello <- info.ServerName
+			return nil, errors.New("enough")
+		}}).Handshake()
+		server.Close()
+	}()
+	go client.Write(record)
+	select {
+	case name := <-hello:
+		return name
+	case <-time.After(5 * time.Second):
+		t.Fatal("crypto/tls did not read a ClientHello")
+		return ""
+	}
+}
+
+// A flow that writes nothing for a while after its knock (WireGuard before its first traffic) is not hedged: the
+// knock over UDP opened the node, and its first answer, long after, is UDP's. Where the UDP knock is lost, the hedge
+// counts from the flow's first write.
+func TestKnockUDPFlowHedgeFromFirstWrite(t *testing.T) {
+	node := newLossyNode(t, CarrierUDP, CarrierTLS)
+	destination := udpService(t, node, nil)
+	o, _ := newCachedBox(t, Options{SPAv2: node.options}, filepath.Join(t.TempDir(), "cache.db"))
+	hooked(o, node, networkNamed("home"))
+	conn, err := o.ListenPacket(context.Background(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Second)
+	if _, ok := firstAnswer(conn, destination, 2*time.Second); !ok {
+		t.Fatal("no answer over UDP")
+	}
+	conn.Close()
+	time.Sleep(50 * time.Millisecond)
+	if node.count(CarrierTLS) != 0 || o.carrier() != CarrierUDP {
+		t.Fatalf("a silent flow hedged: %d ClientHellos, carrier %v", node.count(CarrierTLS), o.carrier())
+	}
+	if _, _, loaded := o.memory().LoadKnockCarrier(o.memoryKey()); loaded {
+		t.Fatal("a carrier kept where UDP opened the node")
+	}
+
+	lost := newLossyNode(t, CarrierTLS)
+	destination = udpService(t, lost, nil)
+	o = newBox(t, Options{SPAv2: lost.options})
+	hooked(o, lost, networkNamed("home"))
+	conn, err = o.ListenPacket(context.Background(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	time.Sleep(3 * time.Second)
+	if lost.count(CarrierTLS) != 0 {
+		t.Fatal("a flow that wrote nothing hedged")
+	}
+	took, ok := firstAnswer(conn, destination, 5*time.Second)
+	t.Logf("first answer %v after the first write", took.Round(10*time.Millisecond))
+	if !ok || took > 2500*time.Millisecond || lost.count(CarrierTLS) != 1 {
+		t.Fatalf("first answer after %v (%v), %d ClientHellos", took, ok, lost.count(CarrierTLS))
+	}
+}
+
+// The hedge of a flow keeps the flow's ctx: the ClientHello names the node as the flow's knock does.
+func TestKnockUDPFlowHedgeNamesTheNode(t *testing.T) {
+	node := newLossyNode(t, CarrierTLS)
+	o := newBox(t, Options{SPAv2: node.options})
+	hooked(o, node, networkNamed("home"))
+	destination := M.ParseSocksaddrHostPort("127.0.0.1", 443)
+	ctx := o.withServerName(context.Background(), "n3kq7p.example.com")
+	if _, err := o.knock(ctx, destination, false); err != nil {
+		t.Fatal(err)
+	}
+	hook := o.answerFor(ctx, destination, false)
+	defer hook.close()
+	hook.wrote()
+	for deadline := time.Now().Add(5 * time.Second); node.count(CarrierTLS) == 0; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no hedge")
+		}
+	}
+	if name := serverNameOf(t, *node.lastTLS.Load()); name != "n3kq7p.example.com" {
+		t.Fatalf("the hedge's ClientHello names %q", name)
 	}
 }

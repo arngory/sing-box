@@ -343,6 +343,21 @@ type answerHook struct {
 	// closed on the first answer or when the flow closes: the flow's hedges stop (hedgeFlow)
 	stop     chan struct{}
 	stopOnce sync.Once
+	// the flow's first and last writes (UnixNano): its hedges count from the first, an answer is to a write before it
+	firstWrite, lastWrite atomic.Int64
+	written               chan struct{}
+}
+
+// wrote: the flow sent something, which the node may answer.
+func (h *answerHook) wrote() {
+	if h == nil || h.done.Load() {
+		return
+	}
+	now := time.Now().UnixNano()
+	h.lastWrite.Store(now)
+	if h.firstWrite.Load() == 0 && h.firstWrite.CompareAndSwap(0, now) {
+		close(h.written)
+	}
 }
 
 func (h *answerHook) answered() {
@@ -367,34 +382,46 @@ func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bo
 	}
 	ctx = context.WithoutCancel(ctx)
 	from, generation := o.carrier(), o.generation.Load()
-	hook := &answerHook{stop: make(chan struct{}), fn: func() {
-		carrier, ok := o.lastWritten(destination, time.Now(), generation)
+	hook := &answerHook{stop: make(chan struct{}), written: make(chan struct{})}
+	hook.fn = func() {
+		// the answer is to the flow's last write before it at the latest: a packet that left after that write
+		// opened nothing for it
+		at := time.Now()
+		if last := hook.lastWrite.Load(); last != 0 {
+			at = time.Unix(0, last)
+		}
+		carrier, ok := o.lastWritten(destination, at, generation)
 		if !ok {
 			carrier = from
 		}
 		o.useCarrier(ctx, destination, from, carrier, generation, creditAnswer)
 		o.opened(ctx, carrier, v2, generation)
-	}}
+	}
 	o.hedgeFlow(ctx, destination, from, generation, hook)
 	return hook
 }
 
 // hedgeFlow: a UDP flow (Hysteria 2, naive over HTTP/3, WireGuard) has no dial that fails, only answers that do not
-// come. While no connection got through on this network, a flow that has had no answer hedgeDelay after the knock it
-// follows knocks over the next carrier, and so on, each carrier once, as a TCP dial's hedges (dialHedged), shared
-// with the parallel flows and dials; the flow goes on, and its next packet passes once the access is open. Its first
-// answer credits the carrier whose packet left last before it (answerFor).
+// come. While no connection got through on this network, a flow that has had no answer hedgeDelay after its first
+// write knocks over the next carrier, and so on, each carrier once, as a TCP dial's hedges (dialHedged), shared with
+// the parallel flows and dials; the flow goes on, and its next packet passes once the access is open. A flow that
+// writes nothing (WireGuard before its first traffic) is not hedged. Its first answer credits the carrier whose packet
+// left last before the flow's last write (answerFor). The knocks keep the flow's ctx: the name for the ClientHello,
+// v2 after the fallback.
 func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, current Carrier, generation uint64, hook *answerHook) {
 	hedges := o.unprovenHedges(current)
 	if len(hedges) == 0 {
 		return
 	}
-	attempt := time.Now()
-	base := o.lastSent(destination)
-	if base.IsZero() || attempt.Sub(base) > hedgeDelay {
-		base = attempt
-	}
 	go func() {
+		select {
+		case <-hook.written:
+		case <-hook.stop:
+			return
+		case <-o.ctx.Done():
+			return
+		}
+		base := time.Unix(0, hook.firstWrite.Load())
 		for i, carrier := range hedges {
 			timer := time.NewTimer(time.Until(base.Add(time.Duration(i+1) * hedgeDelay)))
 			select {
@@ -415,12 +442,14 @@ func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, curre
 				return
 			}
 			o.logger.DebugContext(ctx, "no answer ", hedgeDelay, " after the knock, knocking over ", carrier, " beside the flow")
-			knockCtx, cancel := context.WithTimeout(o.ctx, spa2TCPTimeout+time.Second)
+			knockCtx, cancel := context.WithTimeout(ctx, spa2TCPTimeout+time.Second)
+			stopKnock := context.AfterFunc(o.ctx, cancel)
 			o.knockOnce(knockCtx, destination, func(t *target, _ bool) bool {
 				return t.lastByCarrier[carrier].After(base)
 			}, carrier, func(ctx context.Context, destination M.Socksaddr) error {
 				return o.sendSPA2Over(ctx, destination, carrier)
 			}, false)
+			stopKnock()
 			cancel()
 		}
 	}()

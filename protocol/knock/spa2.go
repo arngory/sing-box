@@ -622,6 +622,11 @@ type trackedConn struct {
 	answer *answerHook
 }
 
+func (c *trackedConn) Write(p []byte) (int, error) {
+	c.answer.wrote()
+	return c.Conn.Write(p)
+}
+
 func (c *trackedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
@@ -643,6 +648,11 @@ type trackedPacketConn struct {
 	once   sync.Once
 	done   func()
 	answer *answerHook
+}
+
+func (c *trackedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	c.answer.wrote()
+	return c.PacketConn.WriteTo(p, addr)
 }
 
 func (c *trackedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
