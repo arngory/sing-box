@@ -988,9 +988,10 @@ type watchdog struct {
 	carrier, from atomic.Int32
 	reknockAt     atomic.Int64
 	generation    atomic.Uint64
-	// SPA v2: the re-knocks of this silence that went unanswered; the watchdog arms again after each, over the next
-	// carrier, until every carrier had one
+	// SPA v2: the re-knocks of this silence that went unanswered, and whether the last one moved the carrier; the
+	// watchdog arms again after each (hedge.go silenceCarrier), at most once per carrier and once more
 	unanswered atomic.Int32
+	rotated    atomic.Bool
 }
 
 func (o *Outbound) newWatchdog(destination M.Socksaddr) *watchdog {
@@ -1004,8 +1005,11 @@ func (o *Outbound) newWatchdog(destination M.Socksaddr) *watchdog {
 
 func (w *watchdog) onRead() {
 	w.lastRead.Store(time.Now().UnixNano())
-	if w.knocked.CompareAndSwap(true, false) {
+	// any answer ends the silence, a re-knock's or not
+	if w.unanswered.Load() != 0 {
 		w.unanswered.Store(0)
+	}
+	if w.knocked.CompareAndSwap(true, false) {
 		o := w.outbound
 		o.logger.Info("server ", w.destination.AddrString(), " answers again after re-knock")
 		// SPA v2: the re-knock's carrier opened it, and is used on this network from now on
@@ -1044,7 +1048,11 @@ func (w *watchdog) onWrite(p []byte) {
 		carrier, rotate := o.silenceCarrier(w.destination)
 		w.from.Store(int32(from))
 		w.reknockAt.Store(time.Now().UnixNano())
-		w.generation.Store(o.generation.Load())
+		if generation := o.generation.Load(); w.generation.Swap(generation) != generation {
+			// a silence on another network: nothing of the last one's re-knocks counts
+			w.unanswered.Store(0)
+		}
+		w.rotated.Store(rotate)
 		if rotate {
 			w.carrier.Store(int32(carrier))
 		}
@@ -1065,13 +1073,19 @@ func (w *watchdog) onWrite(p []byte) {
 		time.AfterFunc(o.silence, func() {
 			if !w.closed.Load() && w.lastRead.Load() < knockedAt {
 				o.logger.Warn("still no reply from ", w.destination.AddrString(), " after re-knock")
-				// SPA v2: the carrier's access did not come back (UDP to the slot ports cut since it opened): the
-				// network counts as not proven again, and the next silence knocks over the next carrier, until each
-				// had its re-knock; a dead node gets one knock per carrier and flow
-				if o.spa2 != nil && len(o.carriers) > 1 && int(w.unanswered.Add(1)) < len(o.carriers) {
-					o.unprove(w.generation.Load())
-					w.carrier.Store(-1)
-					w.knocked.Store(false)
+				// SPA v2: the watchdog arms again for the next silence. Where a connection got through on this
+				// network the carrier in use is knocked over twice (a node restarting is far likelier than a cut
+				// carrier); the second unanswered makes the network unproven again, and the silences after it
+				// knock over the next carriers. One knock per carrier and one more for a dead node, per flow
+				if o.spa2 != nil && len(o.carriers) > 1 {
+					unanswered := int(w.unanswered.Add(1))
+					if unanswered <= len(o.carriers) {
+						if !w.rotated.Load() && unanswered >= 2 {
+							o.unprove(w.generation.Load())
+						}
+						w.carrier.Store(-1)
+						w.knocked.Store(false)
+					}
 				}
 			}
 		})

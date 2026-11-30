@@ -669,8 +669,9 @@ func TestKnockNetworkID(t *testing.T) {
 	}
 }
 
-// udpService answers a datagram only while the node's access is open (a Hysteria 2 or WireGuard server behind it).
-func udpService(t *testing.T, node *lossyNode) M.Socksaddr {
+// udpService answers a datagram only while the node's access is open (a Hysteria 2 or WireGuard server behind it)
+// and it is not muted.
+func udpService(t *testing.T, node *lossyNode, mute *atomic.Bool) M.Socksaddr {
 	t.Helper()
 	service, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -684,7 +685,7 @@ func udpService(t *testing.T, node *lossyNode) M.Socksaddr {
 			if err != nil {
 				return
 			}
-			if node.openNow() {
+			if node.openNow() && (mute == nil || !mute.Load()) {
 				service.WriteTo(buffer[:n], addr)
 			}
 		}
@@ -733,7 +734,7 @@ func untilAnswered(t *testing.T, conn net.PacketConn, destination M.Socksaddr, w
 // the re-knock over UDP goes unanswered, and the next silence knocks over the ClientHello, which brings it back.
 func TestKnockSilenceAfterCarrierCut(t *testing.T) {
 	node := newLossyNode(t, CarrierUDP, CarrierTLS)
-	destination := udpService(t, node)
+	destination := udpService(t, node, nil)
 	o, _ := newCachedBox(t, Options{SPAv2: node.options, Silence: badoption.Duration(300 * time.Millisecond)},
 		filepath.Join(t.TempDir(), "cache.db"))
 	hooked(o, node, networkNamed("home"))
@@ -805,5 +806,49 @@ func TestKnockV3HalfAloneForgetsTheCarrier(t *testing.T) {
 	}
 	if _, _, loaded := memory.LoadKnockCarrier(o.memoryKey()); loaded || o.carrier() != CarrierUDP {
 		t.Fatalf("after the v3 half alone failed: kept %v, carrier %v", loaded, o.carrier())
+	}
+}
+
+// Pauses the server ends by itself (no answer to a re-knock, then answers) start the count of a silence's re-knocks
+// over: after two of them, a cut carrier is still left for the next one.
+func TestKnockSilencePausesDoNotAddUp(t *testing.T) {
+	node := newLossyNode(t, CarrierUDP, CarrierTLS)
+	var mute atomic.Bool
+	destination := udpService(t, node, &mute)
+	o, _ := newCachedBox(t, Options{SPAv2: node.options, Silence: badoption.Duration(300 * time.Millisecond)},
+		filepath.Join(t.TempDir(), "cache.db"))
+	hooked(o, node, networkNamed("home"))
+	conn, err := o.ListenPacket(context.Background(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	w := conn.(*silentPacketConn).watchdog
+	untilAnswered(t, conn, destination, 5*time.Second, node)
+	for pause := range 2 {
+		// the server is silent until a re-knock went unanswered, then answers again of itself
+		mute.Store(true)
+		for deadline := time.Now().Add(10 * time.Second); w.unanswered.Load() == 0; {
+			if time.Now().After(deadline) {
+				t.Fatalf("pause %d: no unanswered re-knock", pause+1)
+			}
+			conn.WriteTo([]byte("hello"), destination.UDPAddr())
+			time.Sleep(100 * time.Millisecond)
+		}
+		mute.Store(false)
+		untilAnswered(t, conn, destination, 5*time.Second, node)
+		if n := w.unanswered.Load(); n != 0 {
+			t.Fatalf("pause %d: %d unanswered re-knocks counted after the answer", pause+1, n)
+		}
+	}
+	if o.carrier() != CarrierUDP {
+		t.Fatalf("the pauses moved the carrier to %v", o.carrier())
+	}
+	// then UDP is cut: the ClientHello is still tried
+	node.arrives[CarrierUDP].Store(false)
+	node.reset()
+	untilAnswered(t, conn, destination, 20*time.Second, node)
+	if node.count(CarrierTLS) != 1 || o.carrier() != CarrierTLS {
+		t.Fatalf("knocks tls %d, carrier %v", node.count(CarrierTLS), o.carrier())
 	}
 }

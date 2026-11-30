@@ -377,8 +377,10 @@ func (o *Outbound) lastCarrier(destination M.Socksaddr) Carrier {
 
 // silenceCarrier: a UDP flow's re-knock on silence goes over the carrier after the last knock's (SPA v2; wraps
 // around) while no connection got through on this network: the last one's access did not come back. On a network
-// where one did, the carrier in use (a silence there is a short outage or the node's restart far more often than a
-// carrier cut, and every such silence would move the carrier); rotate reports which.
+// where one did, over the carrier in use: a silence there is a short outage or the node's restart far more often
+// than a carrier cut, and every such silence would move the carrier. Only after two re-knocks over it went
+// unanswered in one silence does the network count as unproven (outbound.go, the watchdog), and the next silence
+// moves on. rotate reports which.
 func (o *Outbound) silenceCarrier(destination M.Socksaddr) (carrier Carrier, rotate bool) {
 	if o.spa2 == nil || len(o.carriers) < 2 {
 		return o.carrier(), false
