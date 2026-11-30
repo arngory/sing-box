@@ -27,6 +27,9 @@ func TestNekoVLESSPlainUDPName(t *testing.T) {
 		{"plainPacketConn", func(conn *vless.PacketConn) N.PacketReader {
 			return newPlainPacketConn(conn, destination)
 		}, true},
+		{"udp_connect: sing's UnbindPacketConn", func(conn *vless.PacketConn) N.PacketReader {
+			return bufio.NewUnbindPacketConn(newPlainPacketConn(conn, destination))
+		}, true},
 		{"sing's ExtendedPacketConn", func(conn *vless.PacketConn) N.PacketReader {
 			return bufio.NewPacketConn(conn)
 		}, false},

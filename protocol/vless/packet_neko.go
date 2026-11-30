@@ -1,6 +1,8 @@
 package vless
 
 import (
+	"net"
+
 	"github.com/sagernet/sing-vmess/vless"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -42,6 +44,12 @@ func (c *plainPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksadd
 
 func (c *plainPacketConn) FrontHeadroom() int {
 	return 0
+}
+
+// RemoteAddr is the destination, name included: a socket of udp_connect is read through sing's UnbindPacketConn,
+// which takes the source of every packet from it (the TCP address of the server, before).
+func (c *plainPacketConn) RemoteAddr() net.Addr {
+	return c.destination
 }
 
 func (c *plainPacketConn) Upstream() any {
