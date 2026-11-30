@@ -960,3 +960,41 @@ func TestKnockSilencePausesDoNotAddUp(t *testing.T) {
 		t.Fatalf("knocks tls %d, carrier %v", node.count(CarrierTLS), o.carrier())
 	}
 }
+
+// A carrier a silence found on a proven network stays out of the memory on that network: after a failed dial (the
+// network unproven again), a dial over it or a flow's answer does not keep it; a hedge that finds it does.
+func TestKnockUnsavedCarrierStaysUnsaved(t *testing.T) {
+	node := newLossyNode(t, CarrierUDP, CarrierTLS)
+	o, _ := newCachedBox(t, Options{SPAv2: node.options}, filepath.Join(t.TempDir(), "cache.db"))
+	hooked(o, node, networkNamed("home"))
+	ctx := context.Background()
+	destination := M.ParseSocksaddrHostPort("127.0.0.1", 443)
+	generation := o.generation.Load()
+	memory := o.memory()
+	kept := func(when string) {
+		t.Helper()
+		if _, _, loaded := memory.LoadKnockCarrier(o.memoryKey()); loaded {
+			t.Fatalf("%s: the silence's carrier is kept", when)
+		}
+	}
+	o.useCarrier(ctx, destination, CarrierUDP, CarrierUDP, generation, creditSave)
+	o.useCarrier(ctx, destination, CarrierUDP, CarrierTLS, generation, creditProcess)
+	if o.carrier() != CarrierTLS {
+		t.Fatalf("carrier %v", o.carrier())
+	}
+	kept("the silence")
+	o.dialFailed(ctx)
+	o.useCarrier(ctx, destination, CarrierTLS, CarrierTLS, generation, creditSave)
+	kept("a dial over it after a failed one")
+	o.dialFailed(ctx)
+	o.useCarrier(ctx, destination, CarrierTLS, CarrierTLS, generation, creditAnswer)
+	kept("a flow's answer after a failed dial")
+	o.unprove(generation)
+	o.useCarrier(ctx, destination, CarrierTLS, CarrierTLS, generation, creditSave)
+	kept("a dial over it after an unanswered silence")
+	// a dial whose fallback moved it from UDP to the ClientHello keeps it
+	o.useCarrier(ctx, destination, CarrierUDP, CarrierTLS, generation, creditSave)
+	if c, _, loaded := memory.LoadKnockCarrier(o.memoryKey()); !loaded || Carrier(c) != CarrierTLS {
+		t.Fatal("the carrier a fallback found is not kept")
+	}
+}

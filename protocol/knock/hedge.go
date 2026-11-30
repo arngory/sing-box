@@ -59,7 +59,9 @@ type netSession struct {
 	// proven: a dial got through on this network and none failed since (no hedging then)
 	proven  bool
 	learned Carrier
-	// unsaved: learned is not in the memory (a silence's re-knock on a network once proven gave it, creditProcess)
+	// unsaved: learned is not in the memory (a silence's re-knock on a network once proven gave it, creditProcess);
+	// it stays so for the network, proven or not, until another carrier is learned or a dial's hedge or fallback
+	// finds it
 	unsaved bool
 	// the first knock on this network and how many went; whether the node opened yet (the log of the first opening)
 	firstKnock time.Time
@@ -202,7 +204,14 @@ func (o *Outbound) useCarrier(ctx context.Context, destination M.Socksaddr, from
 	}
 	o.sessionAccess.Lock()
 	s := o.sessionLocked()
-	if s.proven && s.learned == carrier && (kind != creditSave || !s.unsaved || from == carrier) {
+	if s.unsaved && s.learned == carrier && (kind != creditSave || from == carrier) {
+		// the carrier creditProcess gave stays unsaved on this network, a failed dial or an unanswered silence
+		// between notwithstanding: only a hedge or a fallback that moves a dial to it keeps it
+		s.proven = true
+		o.sessionAccess.Unlock()
+		return
+	}
+	if s.proven && s.learned == carrier && !s.unsaved {
 		o.sessionAccess.Unlock()
 		return
 	}
