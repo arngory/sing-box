@@ -410,7 +410,10 @@ func (o *Outbound) sendSPA2Packet(ctx context.Context, destination M.Socksaddr, 
 	target := M.Socksaddr{Addr: destination.Addr, Fqdn: destination.Fqdn, Port: port}
 	if carrier == CarrierUDP {
 		o.logger.DebugContext(ctx, "SPA v", spaVersionOf(dst), " to ", destination.AddrString(), " port ", port)
-		o.send(ctx, target, step{port: port, udp: true, payload: packet})
+		// a datagram that did not leave (no route, a socket the system refused) opened nothing
+		if o.send(ctx, target, step{port: port, udp: true, payload: packet}) == nil {
+			o.wrote(destination, carrier)
+		}
 		return nil
 	}
 	serverName := serverNameFrom(ctx)
@@ -430,7 +433,9 @@ func (o *Outbound) sendSPA2Packet(ctx context.Context, destination M.Socksaddr, 
 		o.logger.DebugContext(ctx, "SPA v2 over ", carrier, ": ", err)
 	} else {
 		conn.SetWriteDeadline(time.Now().Add(spa2TCPTimeout))
-		conn.Write(payload)
+		if _, err := conn.Write(payload); err == nil {
+			o.wrote(destination, carrier)
+		}
 		if closer, ok := conn.(interface{ CloseWrite() error }); ok {
 			closer.CloseWrite()
 		}
@@ -450,9 +455,10 @@ func (o *Outbound) dialSPA2Once(ctx context.Context, network string, destination
 	}
 	// the retries are shared with parallel dials (reknock): a packet sent after this dial started serves it
 	// too, so a slot turn that breaks many dials sends one packet, not one per dial
+	generation := o.generation.Load()
 	from := o.carrier()
 	attempt := time.Now()
-	conn, opener, err := o.dialHedged(ctx, network, destination, from)
+	conn, opener, hedged, err := o.dialHedged(ctx, network, destination, from)
 	current := o.carrier()
 	order := o.carriers
 	if err != nil {
@@ -466,6 +472,10 @@ func (o *Outbound) dialSPA2Once(ctx context.Context, network string, destination
 	for _, carrier := range order[slices.Index(order, current)+1:] {
 		if err == nil {
 			break
+		}
+		if slices.Contains(hedged, carrier) {
+			// knocked over beside this dial already: one knock per carrier and dial
+			continue
 		}
 		o.logger.DebugContext(ctx, "dial after SPA over ", Carrier(o.spa2Carrier.Load()), " failed, trying ", carrier, ": ", err)
 		_, knockErr := o.reknock(ctx, destination, attempt, carrier, func(ctx context.Context, destination M.Socksaddr) error {
@@ -490,7 +500,7 @@ func (o *Outbound) dialSPA2Once(ctx context.Context, network string, destination
 		// a UDP dial proves nothing of the knock: the flow's first answer does
 		answer = o.answerFor(ctx, destination, o.knockedV2(ctx, destination))
 	} else {
-		o.useCarrier(ctx, destination, from, opener)
+		o.useCarrier(ctx, destination, from, opener, generation)
 	}
 	// a new TCP connection waits its turn to say hello past a burst's first eight, while three to the node have not
 	// heard from it yet (R5, handshakes.go);

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -39,7 +40,7 @@ import (
 type lossyNode struct {
 	options *SPAv2Options
 	// carriers that reach the node
-	arrives [3]bool
+	arrives [3]atomic.Bool
 	// the knocks that came over each carrier, lost or not
 	knocks [3]atomic.Int32
 	// closed once the service is open; open again after reset (a new network, a restarted node)
@@ -75,7 +76,7 @@ func newLossyNode(t *testing.T, arrives ...Carrier) *lossyNode {
 	t.Cleanup(func() { udp.Close(); tcp.Close() })
 	node := &lossyNode{opened: make(chan struct{}), timeout: 5 * time.Second}
 	for _, c := range arrives {
-		node.arrives[c] = true
+		node.arrives[c].Store(true)
 	}
 	node.options = &SPAv2Options{
 		NodeID: "33333333333333333333333333333333", EpochLen: 86400, SlotLen: 600,
@@ -90,7 +91,7 @@ func newLossyNode(t *testing.T, arrives ...Carrier) *lossyNode {
 	}
 	knocked := func(c Carrier, packet []byte) {
 		node.knocks[c].Add(1)
-		if node.arrives[c] && authenticSPA(params, packet) {
+		if node.arrives[c].Load() && authenticSPA(params, packet) {
 			node.open()
 		}
 	}
@@ -605,6 +606,44 @@ func TestKnockSilenceNextCarrier(t *testing.T) {
 	if opened := log.matching("opened over"); len(opened) != 1 || !strings.Contains(opened[0], "opened over tls, attempt 2, ") {
 		t.Fatalf("the log of the first opening: %q", opened)
 	}
+
+	// on a network where the node answered, a silence (the node restarted) knocks over the carrier in use again
+	node.reset()
+	time.Sleep(2 * time.Second) // past the floor between forced knocks
+	tls := node.count(CarrierTLS)
+	for deadline := time.Now().Add(5 * time.Second); node.count(CarrierTLS) == tls; {
+		if time.Now().After(deadline) {
+			t.Fatalf("no re-knock; knocks udp %d tls %d tcp %d", node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP))
+		}
+		conn.WriteTo([]byte("hello"), destination.UDPAddr())
+		time.Sleep(100 * time.Millisecond)
+	}
+	if node.count(CarrierTCP) != 0 || node.count(CarrierUDP) != 1 || o.carrier() != CarrierTLS {
+		t.Fatalf("a silence on a proven network moved the carrier: knocks udp %d tcp %d, carrier %v",
+			node.count(CarrierUDP), node.count(CarrierTCP), o.carrier())
+	}
+}
+
+// A node that opens to nothing: each carrier once beside the dial, then the fallback after the failed dial knocks the
+// carrier in use once more (the slot may have turned) and none of those knocked beside it.
+func TestKnockHedgeDeadNode(t *testing.T) {
+	node := newLossyNode(t)
+	node.timeout = 2 * time.Second
+	o := newBox(t, Options{SPAv2: node.options})
+	hooked(o, node, networkNamed("home"))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	started := time.Now()
+	if conn, err := o.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("127.0.0.1", 443)); err == nil {
+		conn.Close()
+		t.Fatal("a dead node opened")
+	}
+	time.Sleep(50 * time.Millisecond)
+	udp, tls, tcp := node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP)
+	t.Logf("failed after %v; knocks udp %d tls %d tcp %d", time.Since(started).Round(10*time.Millisecond), udp, tls, tcp)
+	if udp != 2 || tls != 1 || tcp != 1 {
+		t.Fatalf("knocks udp %d tls %d tcp %d, want 2, 1, 1", udp, tls, tcp)
+	}
 }
 
 // The network the core names: its environment and the default interface, and nothing while it is not known.
@@ -627,5 +666,144 @@ func TestKnockNetworkID(t *testing.T) {
 	}
 	if id == "" && o.memoryKey() != "" {
 		t.Fatal("a key for an unknown network")
+	}
+}
+
+// udpService answers a datagram only while the node's access is open (a Hysteria 2 or WireGuard server behind it).
+func udpService(t *testing.T, node *lossyNode) M.Socksaddr {
+	t.Helper()
+	service, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { service.Close() })
+	go func() {
+		buffer := make([]byte, 2048)
+		for {
+			n, addr, err := service.ReadFrom(buffer)
+			if err != nil {
+				return
+			}
+			if node.openNow() {
+				service.WriteTo(buffer[:n], addr)
+			}
+		}
+	}()
+	return M.ParseSocksaddrHostPort("127.0.0.1", uint16(service.LocalAddr().(*net.UDPAddr).Port))
+}
+
+// untilAnswered writes to the flow every 100 ms until it answers.
+func untilAnswered(t *testing.T, conn net.PacketConn, destination M.Socksaddr, within time.Duration, node *lossyNode) {
+	t.Helper()
+	answered := make(chan struct{}, 1)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		buffer := make([]byte, 2048)
+		for {
+			conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			if _, _, err := conn.ReadFrom(buffer); err == nil {
+				select {
+				case answered <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	deadline := time.After(within)
+	for {
+		conn.WriteTo([]byte("hello"), destination.UDPAddr())
+		select {
+		case <-answered:
+			return
+		case <-time.After(100 * time.Millisecond):
+		case <-deadline:
+			t.Fatalf("no answer in %v; knocks udp %d tls %d tcp %d", within, node.count(CarrierUDP),
+				node.count(CarrierTLS), node.count(CarrierTCP))
+		}
+	}
+}
+
+// A long UDP flow on a network where UDP opened the node, then UDP to the slot ports is cut and the access ends:
+// the re-knock over UDP goes unanswered, and the next silence knocks over the ClientHello, which brings it back.
+func TestKnockSilenceAfterCarrierCut(t *testing.T) {
+	node := newLossyNode(t, CarrierUDP, CarrierTLS)
+	destination := udpService(t, node)
+	o, _ := newCachedBox(t, Options{SPAv2: node.options, Silence: badoption.Duration(300 * time.Millisecond)},
+		filepath.Join(t.TempDir(), "cache.db"))
+	hooked(o, node, networkNamed("home"))
+	conn, err := o.ListenPacket(context.Background(), destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	untilAnswered(t, conn, destination, 5*time.Second, node)
+	if o.carrier() != CarrierUDP {
+		t.Fatalf("carrier %v", o.carrier())
+	}
+	node.arrives[CarrierUDP].Store(false)
+	node.reset()
+	started := time.Now()
+	untilAnswered(t, conn, destination, 15*time.Second, node)
+	t.Logf("back after %v; knocks udp %d tls %d tcp %d", time.Since(started).Round(10*time.Millisecond),
+		node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP))
+	if node.count(CarrierTLS) != 1 || node.count(CarrierTCP) != 0 || o.carrier() != CarrierTLS {
+		t.Fatalf("knocks tls %d tcp %d, carrier %v", node.count(CarrierTLS), node.count(CarrierTCP), o.carrier())
+	}
+}
+
+// failingUDP is a dialer whose datagrams never leave (no route, a socket the system refused).
+type failingUDP struct{ N.Dialer }
+
+func (failingUDP) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, errors.New("network is unreachable")
+}
+
+// A UDP knock that did not leave is no packet a connection got through after.
+func TestKnockUDPNotSentNotWritten(t *testing.T) {
+	node := newLossyNode(t, CarrierUDP)
+	o := newBox(t, Options{SPAv2: node.options})
+	o.dialer = failingUDP{o.dialer}
+	destination := M.ParseSocksaddrHostPort("127.0.0.1", 443)
+	if err := o.sendSPA2Packet(context.Background(), destination, CarrierUDP, netip.Addr{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := o.lastWritten(destination, time.Now(), o.generation.Load()); ok {
+		t.Fatal("a datagram that did not leave counts as written")
+	}
+}
+
+// The v3 half of an attempt that the outbound's own deadline ends, with no v2 half after it: a failure of the carrier
+// the memory gave, which is forgotten.
+func TestKnockV3HalfAloneForgetsTheCarrier(t *testing.T) {
+	node := newLossyNode(t)
+	options := *node.options
+	options.Versions = []int{2, 3}
+	o, _ := newCachedBox(t, Options{SPAv2: &options, NodeAddresses: []string{"127.0.0.1"}},
+		filepath.Join(t.TempDir(), "cache.db"))
+	hooked(o, node, networkNamed("home"))
+	memory := o.memory()
+	if err := memory.StoreKnockCarrier(o.memoryKey(), int32(CarrierTLS), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	o.testDialPeer = func(dialCtx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+		// the outbound gives the address up while the v3 half dials
+		time.AfterFunc(200*time.Millisecond, func() { cancel(errOwnTimeout) })
+		<-dialCtx.Done()
+		return nil, dialCtx.Err()
+	}
+	if conn, err := o.dialSPA2(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("127.0.0.1", 443)); err == nil {
+		conn.Close()
+		t.Fatal("the dial went through")
+	}
+	if _, _, loaded := memory.LoadKnockCarrier(o.memoryKey()); loaded || o.carrier() != CarrierUDP {
+		t.Fatalf("after the v3 half alone failed: kept %v, carrier %v", loaded, o.carrier())
 	}
 }

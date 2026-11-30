@@ -121,8 +121,12 @@ type target struct {
 	lastSent       time.Time
 	lastCarrier    Carrier
 	sentGeneration uint64
-	generation     uint64
-	inflight       chan struct{}
+	// SPA v2: when a packet over each carrier last left (its TCP connection made and written for the TCP ones) and
+	// on which network: what a connection got through after (hedge.go)
+	wrote           [3]time.Time
+	wroteGeneration [3]uint64
+	generation      uint64
+	inflight        chan struct{}
 	// SPA v2: the access is renewed while the host is in use
 	lastUse time.Time
 	active  int
@@ -912,12 +916,13 @@ func (o *Outbound) sendSequence(ctx context.Context, destination M.Socksaddr) er
 	return sleep(ctx, max(o.interval, minSettle))
 }
 
-func (o *Outbound) send(ctx context.Context, destination M.Socksaddr, s step) {
+// send knocks one step; it reports whether a UDP datagram failed to leave (a TCP step's answer means nothing).
+func (o *Outbound) send(ctx context.Context, destination M.Socksaddr, s step) error {
 	if s.udp {
 		packetConn, err := o.dialer.ListenPacket(ctx, destination)
 		if err != nil {
 			o.logger.DebugContext(ctx, "knock udp ", destination, ": ", err)
-			return
+			return err
 		}
 		defer packetConn.Close()
 		var addr net.Addr = destination
@@ -934,7 +939,7 @@ func (o *Outbound) send(ctx context.Context, destination M.Socksaddr, s step) {
 		if err != nil {
 			o.logger.DebugContext(ctx, "knock udp ", destination, ": ", err)
 		}
-		return
+		return err
 	}
 	// Like `knock`: one SYN, no waiting for the handshake. A dropped port
 	// never answers, so the attempt is cut before the SYN is retransmitted.
@@ -945,6 +950,7 @@ func (o *Outbound) send(ctx context.Context, destination M.Socksaddr, s step) {
 		// an open knock port; knockd needs `tcpflags = syn` to ignore our FIN
 		conn.Close()
 	}
+	return nil
 }
 
 func tcpAttemptTimeout(interval time.Duration) time.Duration {
@@ -977,8 +983,14 @@ type watchdog struct {
 	pending     atomic.Bool
 	knocked     atomic.Bool
 	closed      atomic.Bool
-	// SPA v2: the carrier of the re-knock under way (-1: none), and the one in use then (hedge.go)
+	// SPA v2: the carrier of the re-knock under way (-1: none), the one in use then, when it began and on which
+	// network (hedge.go)
 	carrier, from atomic.Int32
+	reknockAt     atomic.Int64
+	generation    atomic.Uint64
+	// SPA v2: the re-knocks of this silence that went unanswered; the watchdog arms again after each, over the next
+	// carrier, until every carrier had one
+	unanswered atomic.Int32
 }
 
 func (o *Outbound) newWatchdog(destination M.Socksaddr) *watchdog {
@@ -993,11 +1005,14 @@ func (o *Outbound) newWatchdog(destination M.Socksaddr) *watchdog {
 func (w *watchdog) onRead() {
 	w.lastRead.Store(time.Now().UnixNano())
 	if w.knocked.CompareAndSwap(true, false) {
+		w.unanswered.Store(0)
 		o := w.outbound
 		o.logger.Info("server ", w.destination.AddrString(), " answers again after re-knock")
 		// SPA v2: the re-knock's carrier opened it, and is used on this network from now on
-		if carrier := w.carrier.Swap(-1); carrier >= 0 {
-			o.useCarrier(o.ctx, w.destination, Carrier(w.from.Load()), Carrier(carrier))
+		// only when its packet left before this answer: an answer to the access before it proves nothing
+		if carrier := w.carrier.Swap(-1); carrier >= 0 &&
+			o.wroteSince(w.destination, Carrier(carrier), time.Unix(0, w.reknockAt.Load()), w.generation.Load()) {
+			o.useCarrier(o.ctx, w.destination, Carrier(w.from.Load()), Carrier(carrier), w.generation.Load())
 		}
 	}
 }
@@ -1022,11 +1037,17 @@ func (w *watchdog) onWrite(p []byte) {
 		o := w.outbound
 		ctx, cancel := context.WithTimeout(o.ctx, o.interval*time.Duration(len(o.steps)+2)+5*time.Second)
 		defer cancel()
-		// SPA v2: over the carrier after the last one (hedge.go), whose access did not come back
+		// SPA v2, while no connection got through on this network: over the carrier after the last one (hedge.go),
+		// whose access did not come back
 		o.recall()
-		from, carrier := o.carrier(), o.silenceCarrier(w.destination)
+		from := o.carrier()
+		carrier, rotate := o.silenceCarrier(w.destination)
 		w.from.Store(int32(from))
-		w.carrier.Store(int32(carrier))
+		w.reknockAt.Store(time.Now().UnixNano())
+		w.generation.Store(o.generation.Load())
+		if rotate {
+			w.carrier.Store(int32(carrier))
+		}
 		knocked, err := o.knockOver(ctx, w.destination, true, carrier)
 		if err != nil || !knocked {
 			// nothing sent (another session knocked just now): stay armed
@@ -1039,10 +1060,19 @@ func (w *watchdog) onWrite(p []byte) {
 		} else {
 			o.logger.Warn("no reply from ", w.destination.AddrString(), " for ", o.silence, ", knocked again")
 		}
-		knockedAt := time.Now().UnixNano()
+		// from when the knock began: an answer may come during the settle after the packet, before knockOver returns
+		knockedAt := w.reknockAt.Load()
 		time.AfterFunc(o.silence, func() {
 			if !w.closed.Load() && w.lastRead.Load() < knockedAt {
 				o.logger.Warn("still no reply from ", w.destination.AddrString(), " after re-knock")
+				// SPA v2: the carrier's access did not come back (UDP to the slot ports cut since it opened): the
+				// network counts as not proven again, and the next silence knocks over the next carrier, until each
+				// had its re-knock; a dead node gets one knock per carrier and flow
+				if o.spa2 != nil && len(o.carriers) > 1 && int(w.unanswered.Add(1)) < len(o.carriers) {
+					o.unprove(w.generation.Load())
+					w.carrier.Store(-1)
+					w.knocked.Store(false)
+				}
 			}
 		})
 	})

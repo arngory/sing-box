@@ -210,11 +210,12 @@ func (o *Outbound) markV2(destination M.Socksaddr, hold time.Duration) {
 // address of several) gives v3 half of it, so that a node rolled back is reached in the other half. Where v2 then
 // opens, the address keeps it for a while (spa3V2Hold, shorter when v3 only ran out of time), then v3 again.
 func (o *Outbound) dialSPA2(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	generation := o.generation.Load()
 	if !o.spaDst(ctx, destination).IsValid() || !o.signed(destination.Addr) {
 		v2 := o.knockedV2(ctx, destination)
 		conn, carrier, err := o.dialSPA2Once(ctx, network, destination)
 		if err == nil && N.NetworkName(network) != N.NetworkUDP {
-			o.opened(ctx, carrier, v2)
+			o.opened(ctx, carrier, v2, generation)
 		}
 		return conn, err
 	}
@@ -229,13 +230,14 @@ func (o *Outbound) dialSPA2(ctx context.Context, network string, destination M.S
 	if err == nil {
 		o.v3Alone(destination)
 		if N.NetworkName(network) != N.NetworkUDP {
-			o.opened(ctx, carrier, false)
+			o.opened(ctx, carrier, false, generation)
 		}
 		return conn, nil
 	}
 	if ctx.Err() != nil {
 		// no v2 half after it: the v3 half was the attempt
 		o.endRound(ctx, destination)
+		o.dialFailed(ctx)
 		return nil, err
 	}
 	o.logger.InfoContext(ctx, "SPA v3 did not open ", destination.AddrString(), ", v2 once more (a node before raycontrol v0.35.0?): ", err)
@@ -245,7 +247,7 @@ func (o *Outbound) dialSPA2(ctx context.Context, network string, destination M.S
 		return nil, err
 	}
 	if N.NetworkName(network) != N.NetworkUDP {
-		o.opened(ctx, carrier, true)
+		o.opened(ctx, carrier, true, generation)
 	}
 	hold := spa3V2Hold
 	if outOfTime {
