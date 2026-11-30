@@ -355,6 +355,8 @@ type answerHook struct {
 	send         func(p []byte, addr net.Addr)
 	replayed     atomic.Int32
 	replayAt     atomic.Int64
+	// the carriers whose hedge's replay went (a bit each): one not answered then did not open the access
+	replays atomic.Uint32
 }
 
 // wrote: the flow sent p (to addr), which the node may answer.
@@ -393,6 +395,12 @@ func (h *answerHook) replay(carrier Carrier, credit bool) bool {
 		return false
 	}
 	now := time.Now().UnixNano()
+	for {
+		mask := h.replays.Load()
+		if h.replays.CompareAndSwap(mask, mask|1<<carrier) {
+			break
+		}
+	}
 	if credit {
 		h.replayAt.Store(now)
 		h.replayed.Store(int32(carrier))
@@ -446,18 +454,18 @@ func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bo
 		var carrier Carrier
 		ok := false
 		if replayed := hook.replayed.Load(); replayed >= 0 {
-			// a stealthier hedge whose packet left a settle before the replay may have opened the access, its own
-			// replay or the answer to it lost: it is credited (wrong, it is moved on by the next core's hedge
-			// within seconds; a wrong bare TCP would be kept a day)
+			// a stealthier hedge whose packet left a settle before the replay may have opened the access: it is
+			// credited if no replay went after it (one that went and was not answered says it did not open: a
+			// ClientHello cut after the TCP handshake leaves locally all the same)
 			carrier, ok = Carrier(replayed), true
 			replayAt := time.Unix(0, hook.replayAt.Load()).Add(-minSettle)
-			if earlier, found := o.earliestSettled(destination, since, replayAt, generation, from); found &&
+			if earlier, found := o.earliestSettled(destination, since, replayAt, generation, from, hook.replays.Load()); found &&
 				slices.Index(o.carriers, earlier) < slices.Index(o.carriers, carrier) {
 				carrier = earlier
 			}
 		}
 		if !ok && hook.hedged.Load() {
-			carrier, ok = o.earliestSettled(destination, since, at.Add(-minSettle), generation, from)
+			carrier, ok = o.earliestSettled(destination, since, at.Add(-minSettle), generation, from, hook.replays.Load())
 		}
 		if !ok {
 			carrier, ok = o.lastWritten(destination, since, at, generation)
@@ -544,16 +552,17 @@ func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, curre
 	}()
 }
 
-// earliestSettled is the carrier but from whose last packet for destination on the network of generation left
-// first, after since and no later than at; false: none.
-func (o *Outbound) earliestSettled(destination M.Socksaddr, since, at time.Time, generation uint64, from Carrier) (Carrier, bool) {
+// earliestSettled is the carrier but from and those in skip (a bit each) whose last packet for destination on the
+// network of generation left first, after since and no later than at; false: none.
+func (o *Outbound) earliestSettled(destination M.Socksaddr, since, at time.Time, generation uint64, from Carrier, skip uint32) (Carrier, bool) {
 	t := o.target(destination.AddrString())
 	t.access.Lock()
 	defer t.access.Unlock()
 	var first time.Time
 	var carrier Carrier
 	for c := range t.wrote {
-		if Carrier(c) == from || t.wroteGeneration[c] != generation || !t.wrote[c].After(since) || t.wrote[c].After(at) {
+		if Carrier(c) == from || skip&(1<<c) != 0 || t.wroteGeneration[c] != generation || !t.wrote[c].After(since) ||
+			t.wrote[c].After(at) {
 			continue
 		}
 		if first.IsZero() || t.wrote[c].Before(first) {

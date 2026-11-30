@@ -1330,8 +1330,8 @@ func quicLike(conn net.PacketConn, destination M.Socksaddr, within time.Duration
 
 // A QUIC flow where the UDP knock is lost repeats its Initial at 1 s, then 3 s: the node, open over the ClientHello
 // from about 1.9 s, would answer only at the 3 s repeat. The flow's last datagram goes once more after the hedge's
-// knock, the answer comes then, and the ClientHello is credited and kept; where the ClientHello does not get through
-// (its connection reset on the way) and bare TCP opens, bare TCP is.
+// knock, the answer comes then, and the ClientHello is credited and kept; where the ClientHello leaves but does not
+// open the node (cut after the TCP handshake) and bare TCP does, bare TCP is.
 func TestKnockUDPFlowReplayAfterHedge(t *testing.T) {
 	for _, c := range []struct {
 		arrives Carrier
@@ -1342,9 +1342,6 @@ func TestKnockUDPFlowReplayAfterHedge(t *testing.T) {
 			destination := udpService(t, node, nil)
 			o, _ := newCachedBox(t, Options{SPAv2: node.options}, filepath.Join(t.TempDir(), "cache.db"))
 			log := hooked(o, node, networkNamed("home"))
-			if c.arrives == CarrierTCP {
-				o.dialer = &failingFirstTCP{Dialer: o.dialer}
-			}
 			conn, err := o.ListenPacket(context.Background(), destination)
 			if err != nil {
 				t.Fatal(err)
@@ -1381,7 +1378,7 @@ func TestKnockUDPFlowCreditsEarliestSettledHedge(t *testing.T) {
 	for _, c := range []Carrier{CarrierUDP, CarrierTLS, CarrierTCP} {
 		knockNow(t, o, destination, c)
 	}
-	carrier, ok := o.earliestSettled(destination, time.Time{}, time.Now(), generation, CarrierUDP)
+	carrier, ok := o.earliestSettled(destination, time.Time{}, time.Now(), generation, CarrierUDP, 0)
 	if !ok || carrier != CarrierTLS {
 		t.Fatalf("credited %v (%v), want tls", carrier, ok)
 	}
@@ -1455,31 +1452,24 @@ func (d failingTCP) DialContext(ctx context.Context, network string, destination
 	return d.Dialer.DialContext(ctx, network, destination)
 }
 
-// failingFirstTCP is a dialer whose first TCP connection fails (a ClientHello reset on the way).
-type failingFirstTCP struct {
-	N.Dialer
-	failed atomic.Bool
-}
-
-func (d *failingFirstTCP) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	if N.NetworkName(network) == N.NetworkTCP && d.failed.CompareAndSwap(false, true) {
-		return nil, errors.New("connection reset by peer")
-	}
-	return d.Dialer.DialContext(ctx, network, destination)
-}
-
-// The ClientHello opens the node, but its replay or the answer to it is lost, and so is the flow's own repeat; the
-// answer comes to the replay after bare TCP: the ClientHello, whose packet left a settle before, is credited, not
-// bare TCP.
-func TestKnockUDPFlowReplayCreditsStealthierHedge(t *testing.T) {
+// The ClientHello's packet left and its replay went, but no answer came (the replay or the answer lost on a lossy
+// network, or the ClientHello cut by DPI after the TCP handshake): the answer to the replay after bare TCP credits
+// bare TCP, a replay unanswered being a sign the ClientHello did not open.
+func TestKnockUDPFlowReplayUnansweredNotCredited(t *testing.T) {
 	node := newLossyNode(t, CarrierTLS, CarrierTCP)
 	var mute atomic.Bool
 	mute.Store(true)
 	destination := udpService(t, node, &mute)
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
 		// the answers are lost until bare TCP was knocked over
 		for node.count(CarrierTCP) == 0 {
-			time.Sleep(10 * time.Millisecond)
+			select {
+			case <-done:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
 		}
 		mute.Store(false)
 	}()
@@ -1494,13 +1484,33 @@ func TestKnockUDPFlowReplayCreditsStealthierHedge(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	t.Logf("first answer %v after the first write; knocks udp %d tls %d tcp %d", took.Round(10*time.Millisecond),
 		node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP))
-	if !ok {
-		t.Fatal("no answer")
+	if !ok || o.carrier() != CarrierTCP {
+		t.Fatalf("answered %v, carrier %v, want tcp", ok, o.carrier())
 	}
+}
+
+// A ClientHello knocked a settle before the replay after bare TCP, by another dial or flow, with no replay of this
+// flow after it: it may have opened the access, and the stealthier carrier is credited.
+func TestKnockUDPFlowReplayCreditsStealthierHedge(t *testing.T) {
+	node := newLossyNode(t, CarrierTLS, CarrierTCP)
+	o := newBox(t, Options{SPAv2: node.options})
+	hooked(o, node, networkNamed("home"))
+	destination := M.ParseSocksaddrHostPort("127.0.0.1", 443)
+	ctx := context.Background()
+	if _, err := o.knock(ctx, destination, false); err != nil {
+		t.Fatal(err)
+	}
+	hook := o.answerFor(ctx, destination, false)
+	defer hook.close()
+	knockNow(t, o, destination, CarrierTLS)
+	knockNow(t, o, destination, CarrierTCP)
+	hook.packet, hook.packetAddr = []byte("initial"), destination.UDPAddr()
+	hook.send = func([]byte, net.Addr) {}
+	if !hook.replay(CarrierTCP, true) {
+		t.Fatal("no replay")
+	}
+	hook.answered()
 	if o.carrier() != CarrierTLS {
 		t.Fatalf("carrier %v, want tls", o.carrier())
-	}
-	if kept, _, loaded := o.memory().LoadKnockCarrier(o.memoryKey()); !loaded || Carrier(kept) != CarrierTLS {
-		t.Fatalf("kept %v (%v), want tls", Carrier(kept), loaded)
 	}
 }
