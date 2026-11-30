@@ -76,6 +76,11 @@ func (i *ClientInstance) IsFullRandomXorMode() bool {
 }
 
 func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
+	return i.handshake(conn, true)
+}
+
+// handshake is Handshake; allow0RTT false makes it 1-RTT even with a ticket (neko: the redial of HandshakeRedial).
+func (i *ClientInstance) handshake(conn net.Conn, allow0RTT bool) (*CommonConn, error) {
 	if i.NfsPKeys == nil {
 		return nil, E.New("uninitialized")
 	}
@@ -123,7 +128,7 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 	}
 	nfsAEAD := NewAEAD(iv, nfsKey, c.UseAES)
 
-	if i.Seconds > 0 {
+	if i.Seconds > 0 && allow0RTT {
 		i.RWLock.RLock()
 		if time.Now().Before(i.Expire) {
 			c.Client = i

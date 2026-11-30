@@ -39,6 +39,8 @@ type Outbound struct {
 	// the VLESS post-quantum encryption layer (from sing-box-lx), nil unless
 	// `encryption` is set; it wraps the dialed conn beneath the vless client
 	encryption *encryption.ClientInstance
+	// encryptionUnderAuthenticatedTLS: REALITY or verified TLS beneath the encryption layer (lx_encryption.go)
+	encryptionUnderAuthenticatedTLS bool
 	outbound.Adapter
 	logger          logger.ContextLogger
 	dialer          N.Dialer
@@ -113,6 +115,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			return nil, E.Cause(err, "parse encryption")
 		}
 		outbound.encryption = &encryption.ClientInstance{}
+		outbound.encryptionUnderAuthenticatedTLS = tlsAuthenticatesStream(options.TLS)
 		err = outbound.encryption.Init(encryptionConfig.keys, encryptionConfig.xorMode, encryptionConfig.seconds, encryptionConfig.padding)
 		if err != nil {
 			return nil, E.Cause(err, "initialize encryption")
@@ -241,19 +244,21 @@ func (h *vlessDialer) dialTLS(ctx context.Context) (net.Conn, error) {
 	return conn, err
 }
 
+// dialServer opens a connection to the server: the transport's, TLS or TCP.
+func (h *vlessDialer) dialServer(ctx context.Context) (net.Conn, error) {
+	if h.transport != nil {
+		return h.transport.DialContext(ctx)
+	} else if h.tlsDialer != nil {
+		return h.dialTLS(ctx)
+	}
+	return h.dialer.DialContext(ctx, N.NetworkTCP, h.serverAddr)
+}
+
 func (h *vlessDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
-	var conn net.Conn
-	var err error
-	if h.transport != nil {
-		conn, err = h.transport.DialContext(ctx)
-	} else if h.tlsDialer != nil {
-		conn, err = h.dialTLS(ctx)
-	} else {
-		conn, err = h.dialer.DialContext(ctx, N.NetworkTCP, h.serverAddr)
-	}
+	conn, err := h.dialServer(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -291,15 +296,7 @@ func (h *vlessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
-	var conn net.Conn
-	var err error
-	if h.transport != nil {
-		conn, err = h.transport.DialContext(ctx)
-	} else if h.tlsDialer != nil {
-		conn, err = h.dialTLS(ctx)
-	} else {
-		conn, err = h.dialer.DialContext(ctx, N.NetworkTCP, h.serverAddr)
-	}
+	conn, err := h.dialServer(ctx)
 	if err != nil {
 		common.Close(conn)
 		return nil, err

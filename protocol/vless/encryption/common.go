@@ -42,6 +42,9 @@ type CommonConn struct {
 	PeerPadding []byte
 	rawInput    bytes.Buffer
 	input       bytes.Reader
+	// zeroRTT, of a 0-RTT conn from HandshakeRedial, keeps what was written until the server's first record, to
+	// send it again over a 1-RTT handshake should the server not know the ticket (neko: lx_redial.go)
+	zeroRTT *zeroRTTRedial
 }
 
 func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
@@ -55,6 +58,13 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
+	if z := c.zeroRTT; z != nil && z.pending.Load() {
+		return z.write(c, b)
+	}
+	return c.write(b)
+}
+
+func (c *CommonConn) write(b []byte) (int, error) {
 	outBytes := OutBytesPool.Get().([]byte)
 	defer OutBytesPool.Put(outBytes)
 	for n := 0; n < len(b); {
@@ -122,9 +132,20 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 				c.Client.Expire = time.Now() // expired
 			}
 			c.Client.RWLock.Unlock()
+			// neko: the server answered the ticket with noise (expired, past its keys, evicted): with a way to
+			// redial, a 1-RTT handshake on a new connection takes over this conn and what it sent, unseen above
+			if c.zeroRTT != nil {
+				if err := c.redial1RTT(); err != nil {
+					return 0, E.Cause(err, "new handshake needed")
+				}
+				return c.Read(b)
+			}
 			return 0, E.New("new handshake needed")
 		}
 		return 0, err
+	}
+	if c.Client != nil && c.zeroRTT != nil {
+		c.zeroRTT.confirm() // the server took the ticket
 	}
 	c.Client = nil
 	if c.rawInput.Cap() < l {
