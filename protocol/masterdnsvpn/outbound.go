@@ -31,7 +31,10 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.MasterDNSVPNOutboundOptions](registry, C.TypeMasterDNSVPN, NewOutbound)
 }
 
-var _ adapter.Outbound = (*Outbound)(nil)
+var (
+	_ adapter.Outbound                = (*Outbound)(nil)
+	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+)
 
 // Outbound runs the MasterDnsVPN client in process and hands it connections through
 // in-memory pipes: no loopback port another app could use or take over.
@@ -43,6 +46,8 @@ type Outbound struct {
 	dialer  *dialer.DefaultDialer
 	tcpMode bool
 	conns   chan net.Conn
+	// the network changed: the client's session sockets opened anew (embed.Options.NetworkChanged)
+	networkChanged chan struct{}
 
 	access sync.Mutex
 	cancel context.CancelFunc
@@ -124,20 +129,23 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	conns := make(chan net.Conn)
+	networkChanged := make(chan struct{}, 1)
 	return &Outbound{
-		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeMasterDNSVPN, tag, []string{N.NetworkTCP}, options.DialerOptions),
-		ctx:     ctx,
-		logger:  logger,
-		dialer:  uplink,
-		tcpMode: mode == "TCP",
-		conns:   conns,
+		Adapter:        outbound.NewAdapterWithDialerOptions(C.TypeMasterDNSVPN, tag, []string{N.NetworkTCP}, options.DialerOptions),
+		ctx:            ctx,
+		logger:         logger,
+		dialer:         uplink,
+		tcpMode:        mode == "TCP",
+		conns:          conns,
+		networkChanged: networkChanged,
 		options: embed.Options{
-			Config:      config,
-			Resolvers:   options.Resolvers,
-			WorkDir:     workDir,
-			Conns:       conns,
-			ProtectPath: options.ProtectPath,
-			Tagger:      tagger,
+			Config:         config,
+			Resolvers:      options.Resolvers,
+			WorkDir:        workDir,
+			Conns:          conns,
+			NetworkChanged: networkChanged,
+			ProtectPath:    options.ProtectPath,
+			Tagger:         tagger,
 		},
 	}, nil
 }
@@ -161,6 +169,15 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 	}()
 	return nil
+}
+
+// InterfaceUpdated: the session's sockets are bound to the interface of when they were opened, which may be gone
+// (Wi-Fi off, the cable in): the client opens them anew, its session kept, and its pooled sockets to the resolvers too.
+func (h *Outbound) InterfaceUpdated(ctx context.Context) {
+	select {
+	case h.networkChanged <- struct{}{}:
+	default:
+	}
 }
 
 func (h *Outbound) Close() error {

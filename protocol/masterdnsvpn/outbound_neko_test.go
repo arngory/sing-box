@@ -75,3 +75,28 @@ func TestNekoMasterDNSVPNLifecycle(t *testing.T) {
 		}
 	}
 }
+
+// The core's word that the default interface changed reaches the client (embed.Options.NetworkChanged), which opens
+// its session's sockets anew; words while one waits are one.
+func TestNekoMasterDNSVPNInterfaceUpdated(t *testing.T) {
+	outbound, err := NewOutbound(context.Background(), nil, log.NewNOPFactory().Logger(), "mdv", option.MasterDNSVPNOutboundOptions{
+		Domains:   []string{"v.example.com"},
+		Resolvers: []string{"192.0.2.53"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := outbound.(*Outbound)
+	h.InterfaceUpdated(context.Background())
+	h.InterfaceUpdated(context.Background())
+	select {
+	case <-h.options.NetworkChanged:
+	default:
+		t.Fatal("no word for the client")
+	}
+	select {
+	case <-h.options.NetworkChanged:
+		t.Fatal("two words")
+	default:
+	}
+}

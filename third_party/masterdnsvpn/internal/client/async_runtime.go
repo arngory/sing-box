@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"masterdnsvpn-go/internal/arq"
@@ -327,6 +328,16 @@ func (c *Client) StartAsyncRuntime(parentCtx context.Context) error {
 	}
 
 	c.tunnelConns = conns
+	c.tunnelSlots = make([]*atomic.Pointer[net.UDPConn], len(conns))
+	for i, conn := range conns {
+		c.tunnelSlots[i] = new(atomic.Pointer[net.UDPConn])
+		c.tunnelSlots[i].Store(conn)
+	}
+	// these sockets are new: a word of a change before them is taken
+	select {
+	case <-c.rebindSignal:
+	default:
+	}
 
 	c.log.Infof("\U0001F4E1 <cyan>Async Runtime Initialized: <green>%d RX/TX Workers</green>, <green>%d Processors</green></cyan>",
 		c.tunnelRX_TX_Workers, c.tunnelProcessWorkers)
@@ -350,7 +361,7 @@ func (c *Client) StartAsyncRuntime(parentCtx context.Context) error {
 	// 6. Spawn Reader Workers (High-speed ingestion)
 	for i := 0; i < c.tunnelRX_TX_Workers; i++ {
 		c.asyncWG.Add(1)
-		go c.asyncReaderWorker(runtimeCtx, i, conns[i])
+		go c.asyncReaderWorker(runtimeCtx, i, c.tunnelSlots[i])
 	}
 
 	// 5. Spawn Processor Workers (Parallel data analysis)
@@ -368,7 +379,7 @@ func (c *Client) StartAsyncRuntime(parentCtx context.Context) error {
 	// 7. Spawn Writer Workers (UDP send stage)
 	for i := 0; i < c.tunnelRX_TX_Workers; i++ {
 		c.asyncWG.Add(1)
-		go c.asyncWriterWorker(runtimeCtx, i, conns[i])
+		go c.asyncWriterWorker(runtimeCtx, i, c.tunnelSlots[i])
 	}
 
 	// 8. Spawn Dispatcher (Fair Queuing & Packing)
@@ -516,6 +527,7 @@ func (c *Client) closeTunnelSockets() {
 		}
 	}
 	c.tunnelConns = nil
+	c.tunnelSlots = nil
 }
 
 // asyncPlanEncodeWorker chooses runtime targets, applies fan-out policy, encodes
@@ -760,14 +772,13 @@ func (c *Client) buildPlannedOutboundFrames(
 }
 
 // asyncWriterWorker sends already-built DNS packets on the assigned socket.
-func (c *Client) asyncWriterWorker(ctx context.Context, id int, conn *net.UDPConn) {
+func (c *Client) asyncWriterWorker(ctx context.Context, id int, slot *atomic.Pointer[net.UDPConn]) {
 	defer c.asyncWG.Done()
 	c.log.Debugf("\U0001F680 <green>Writer Worker <cyan>#%d</cyan> started</green>", id)
 	var lastDeadline time.Time
+	// neko: the slot's socket, taken anew for each task: rebindTunnelSockets swaps it
+	var conn *net.UDPConn
 	localAddr := ""
-	if conn != nil && conn.LocalAddr() != nil {
-		localAddr = conn.LocalAddr().String()
-	}
 	refreshWindow := c.tunnelPacketTimeout / 2
 	if refreshWindow < 250*time.Millisecond {
 		refreshWindow = 250 * time.Millisecond
@@ -781,6 +792,12 @@ func (c *Client) asyncWriterWorker(ctx context.Context, id int, conn *net.UDPCon
 				return
 			}
 			c.signalWriterQueueSpace()
+			if current := slot.Load(); current != conn {
+				conn, lastDeadline, localAddr = current, time.Time{}, ""
+				if conn != nil && conn.LocalAddr() != nil {
+					localAddr = conn.LocalAddr().String()
+				}
+			}
 			now := time.Now()
 			if c.tunnelPacketTimeout > 0 {
 				if lastDeadline.IsZero() || now.Add(refreshWindow).After(lastDeadline) {
@@ -811,19 +828,24 @@ func (c *Client) asyncWriterWorker(ctx context.Context, id int, conn *net.UDPCon
 }
 
 // asyncReaderWorker reads raw UDP data and pushes to the rxChannel (Internal Queue).
-func (c *Client) asyncReaderWorker(ctx context.Context, id int, conn *net.UDPConn) {
+func (c *Client) asyncReaderWorker(ctx context.Context, id int, slot *atomic.Pointer[net.UDPConn]) {
 	defer c.asyncWG.Done()
 	c.log.Debugf("\U0001F442 <green>Reader Worker <cyan>#%d</cyan> started</green>", id)
+	// neko: the slot's socket; a read the swap broke goes on from its new one
+	var conn *net.UDPConn
 	localAddr := ""
-	if conn != nil && conn.LocalAddr() != nil {
-		localAddr = conn.LocalAddr().String()
-	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
+			if current := slot.Load(); current != conn {
+				conn, localAddr = current, ""
+				if conn != nil && conn.LocalAddr() != nil {
+					localAddr = conn.LocalAddr().String()
+				}
+			}
 			buf := c.udpBufferPool.Get().([]byte)
 			n, addr, err := conn.ReadFromUDP(buf)
 			if err != nil {

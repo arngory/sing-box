@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"syscall"
 
 	"masterdnsvpn-go/internal/sockprotect"
@@ -56,20 +57,123 @@ func (c *Client) SetSocketControl(control func(network, address string, rc sysca
 }
 
 // sessionResolver is the address the session's unconnected sockets are bound
-// for (neko): the first active resolver's, as an interface is picked by where
-// a socket sends (a resolver reached by another interface than the default
-// one, on the LAN or a bridge). One for all: resolvers reached by different
-// interfaces are not. "" before any is active.
+// for (neko): they send to all of the session's resolvers, and an interface is
+// picked by where a socket sends (a resolver on the LAN of another interface
+// than the default one, on a bridge). The first active resolver's but a
+// loopback or multicast one (no interface is bound for those: the socket would
+// follow the routes, into a TUN); "" (the default interface) where none is
+// left, or where the resolvers lie on different interfaces' networks, which no
+// one binding reaches.
 func (c *Client) sessionResolver() string {
 	if c.balancer == nil {
 		return ""
 	}
-	for _, conn := range c.balancer.ActiveConnections() {
-		if conn.ResolverLabel != "" {
-			return conn.ResolverLabel
+	return c.pickSessionResolver(c.balancer.ActiveConnections(), onLinkInterface)
+}
+
+func (c *Client) pickSessionResolver(connections []Connection, onLink func(netip.Addr) string) string {
+	var first string
+	links := map[string]bool{}
+	for _, conn := range connections {
+		addr, err := netip.ParseAddr(conn.Resolver)
+		if err != nil || conn.ResolverLabel == "" {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsMulticast() || addr.IsUnspecified() {
+			continue
+		}
+		if first == "" {
+			first = conn.ResolverLabel
+		}
+		links[onLink(addr)] = true
+	}
+	if len(links) > 1 {
+		if c.log != nil {
+			c.log.Warnf("<yellow>The resolvers lie on different interfaces' networks: the session's sockets bound to the default interface</yellow>")
+		}
+		return ""
+	}
+	return first
+}
+
+// onLinkInterface is the running interface whose network holds addr, as the
+// core's interface finder picks one by address (its own address first); "" for
+// none (the default interface's), or where the interfaces are not listed.
+func onLinkInterface(addr netip.Addr) string {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	var containing string
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagRunning == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			prefix, err := netip.ParsePrefix(ipNet.String())
+			if err != nil {
+				continue
+			}
+			if prefix.Addr().Unmap() == addr {
+				return iface.Name
+			}
+			if containing == "" && prefix.Masked().Contains(addr) {
+				containing = iface.Name
+			}
 		}
 	}
-	return ""
+	return containing
+}
+
+// RequestSocketRebind tells the client the network changed (neko): the Run
+// loop opens the session's sockets anew (rebindTunnelSockets), bound for the
+// new uplink. A word while none is open is taken by the next ones.
+func (c *Client) RequestSocketRebind() {
+	select {
+	case c.rebindSignal <- struct{}{}:
+	default:
+	}
+}
+
+// rebindTunnelSockets swaps each worker's socket for a new one, the session
+// kept: the old ones stay bound to an interface that may be gone. The workers
+// take the new ones from their slots; closing the old ones ends a read in
+// progress. Where a new one cannot be had (no route yet), the old ones stay
+// until the next change. The resolvers' pooled sockets are closed, the next
+// queries dial anew. Run's goroutine only, as StartAsyncRuntime.
+func (c *Client) rebindTunnelSockets() {
+	c.closeResolverConnPools()
+	if len(c.tunnelSlots) == 0 {
+		return
+	}
+	fresh := make([]*net.UDPConn, 0, len(c.tunnelSlots))
+	for range c.tunnelSlots {
+		conn, err := c.listenUDPProtected(context.Background(), "0.0.0.0:0")
+		if err != nil {
+			for _, opened := range fresh {
+				_ = opened.Close()
+			}
+			c.log.Warnf("<yellow>The network changed, the session's sockets kept: %v</yellow>", err)
+			return
+		}
+		fresh = append(fresh, conn)
+	}
+	for i, slot := range c.tunnelSlots {
+		if old := slot.Swap(fresh[i]); old != nil {
+			_ = old.Close()
+		}
+	}
+	c.tunnelConns = fresh
+	c.log.Infof("<cyan>The network changed: the session's %d sockets opened anew</cyan>", len(fresh))
 }
 
 // protectFD hands the socket to the FD_CONTROL_UNIX_SOCKET protect server, if set.

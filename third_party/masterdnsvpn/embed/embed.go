@@ -36,6 +36,9 @@ type Options struct {
 	// dialer's sockets are (auto_detect_interface, bind_interface, routing_mark): its own TUN would otherwise take them
 	// back in.
 	Control func(network, address string, c syscall.RawConn) error
+	// NetworkChanged, nil off: each word opens the session's sockets anew, the session kept, so that Control binds
+	// them for the new uplink (the old ones stay bound to an interface that may be gone)
+	NetworkChanged <-chan struct{}
 	// Tagger tags every query with the device's tag (dnsauth for masterdns, raycontrol
 	// docs/spec/dnsauth-masterdns.md §2): HMAC-SHA256(K, "dnsauth1" || uint32_be(epoch) || nonce || frame)[:8];
 	// nil: untagged. Needs DATA_ENCRYPTION_METHOD 3-5.
@@ -85,6 +88,18 @@ func Run(ctx context.Context, options Options) error {
 	}
 	if options.Control != nil {
 		app.SetSocketControl(options.Control)
+	}
+	if options.NetworkChanged != nil {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-options.NetworkChanged:
+					app.RequestSocketRebind()
+				}
+			}
+		}()
 	}
 	if options.Tagger != nil {
 		if err := app.SetQueryTagger(options.Tagger); err != nil {

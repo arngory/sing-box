@@ -100,9 +100,13 @@ type Client struct {
 	lastRXDropLogUnix     atomic.Int64
 
 	// Async Runtime Workers & Channels
-	asyncWG              sync.WaitGroup
-	asyncCancel          context.CancelFunc
-	tunnelConns          []*net.UDPConn
+	asyncWG     sync.WaitGroup
+	asyncCancel context.CancelFunc
+	tunnelConns []*net.UDPConn
+	// neko: each RX/TX worker's socket, swapped for a new one when the network changes (rebindTunnelSockets)
+	tunnelSlots []*atomic.Pointer[net.UDPConn]
+	// neko: the embedding program's word that the network changed (RequestSocketRebind)
+	rebindSignal         chan struct{}
 	plannerQueue         chan plannerTask
 	encodedTXChannel     chan writerTask
 	rxChannel            chan asyncReadPacket
@@ -306,6 +310,7 @@ func New(cfg config.ClientConfig, log *logger.Logger, codec *security.Codec) *Cl
 		localDNSCacheFlushTick: time.Duration(cfg.LocalDNSCacheFlushSec) * time.Second,
 		orphanQueue:            mlq.New[VpnProto.Packet](cfg.EffectiveOrphanQueueInitialCapacity()),
 		sessionResetSignal:     make(chan struct{}, 1),
+		rebindSignal:           make(chan struct{}, 1),
 		socksRateLimit:         newSocksRateLimiter(),
 	}
 
@@ -435,8 +440,22 @@ func (c *Client) Run(ctx context.Context) error {
 				sessionInitRetryFailures = 0
 				sessionInitRetryDelay = 0
 				if err := c.StartAsyncRuntime(ctx); err != nil {
+					// neko: as a failed init, not the end of the client (no route for a moment: the network went
+					// between the session's init and its sockets)
+					c.StopAsyncRuntime()
+					c.resetSessionState(true)
+					sessionInitRetryFailures++
+					sessionInitRetryDelay = c.nextSessionInitRetryDelay(sessionInitRetryFailures)
 					c.log.Errorf("<red>❌ Async Runtime failed to launch: %v</red>", err)
-					return err
+					c.log.Warnf("<yellow>Session init retry backoff: %s</yellow>", sessionInitRetryDelay)
+					select {
+					case <-ctx.Done():
+						c.notifySessionCloseBurst(time.Second)
+						c.StopAsyncRuntime()
+						return nil
+					case <-time.After(sessionInitRetryDelay):
+					}
+					continue
 				}
 
 				c.InitVirtualStream0()
@@ -468,6 +487,8 @@ func (c *Client) Run(ctx context.Context) error {
 				case <-time.After(sessionInitRetryDelay):
 				}
 				continue
+			case <-c.rebindSignal:
+				c.rebindTunnelSockets()
 			case <-time.After(1 * time.Second):
 			}
 		}
