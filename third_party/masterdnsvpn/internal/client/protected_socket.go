@@ -63,32 +63,44 @@ func (c *Client) SetSocketControl(control func(network, address string, rc sysca
 // loopback or multicast one (no interface is bound for those: the socket would
 // follow the routes, into a TUN); "" (the default interface) where none is
 // left, or where the resolvers lie on different interfaces' networks, which no
-// one binding reaches.
+// one binding reaches. Once for all the sockets of a pass (StartAsyncRuntime,
+// rebindTunnelSockets), which take it as listenUDPProtected's remote.
 func (c *Client) sessionResolver() string {
 	if c.balancer == nil {
 		return ""
 	}
-	return c.pickSessionResolver(c.balancer.ActiveConnections(), onLinkInterface)
+	return c.pickSessionResolver(c.balancer.ActiveConnections(), snapshotLinks)
 }
 
-func (c *Client) pickSessionResolver(connections []Connection, onLink func(netip.Addr) string) string {
-	var first string
-	links := map[string]bool{}
+// pickSessionResolver is sessionResolver of connections: links lists the
+// interfaces once, at the first resolver that needs them; each resolver
+// address is looked up once, however many domains it serves.
+func (c *Client) pickSessionResolver(connections []Connection, links func() func(netip.Addr) string) string {
+	var (
+		first  string
+		onLink func(netip.Addr) string
+	)
+	seen := map[netip.Addr]bool{}
+	on := map[string]bool{}
 	for _, conn := range connections {
 		addr, err := netip.ParseAddr(conn.Resolver)
 		if err != nil || conn.ResolverLabel == "" {
 			continue
 		}
 		addr = addr.Unmap()
-		if addr.IsLoopback() || addr.IsMulticast() || addr.IsUnspecified() {
+		if addr.IsLoopback() || addr.IsMulticast() || addr.IsUnspecified() || seen[addr] {
 			continue
 		}
+		seen[addr] = true
 		if first == "" {
 			first = conn.ResolverLabel
 		}
-		links[onLink(addr)] = true
+		if onLink == nil {
+			onLink = links()
+		}
+		on[onLink(addr)] = true
 	}
-	if len(links) > 1 {
+	if len(on) > 1 {
 		if c.log != nil {
 			c.log.Warnf("<yellow>The resolvers lie on different interfaces' networks: the session's sockets bound to the default interface</yellow>")
 		}
@@ -97,15 +109,17 @@ func (c *Client) pickSessionResolver(connections []Connection, onLink func(netip
 	return first
 }
 
-// onLinkInterface is the running interface whose network holds addr, as the
-// core's interface finder picks one by address (its own address first); "" for
-// none (the default interface's), or where the interfaces are not listed.
-func onLinkInterface(addr netip.Addr) string {
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		return ""
+// snapshotLinks lists the running interfaces' networks once and gives the
+// lookup of an address in them: the interface whose network holds it, as the
+// core's interface finder picks one by address (its own address first); ""
+// for none (the default interface's), or where the interfaces are not listed.
+var snapshotLinks = func() func(netip.Addr) string {
+	type link struct {
+		name   string
+		prefix netip.Prefix
 	}
-	var containing string
+	var links []link
+	interfaces, _ := net.Interfaces()
 	for _, iface := range interfaces {
 		if iface.Flags&net.FlagRunning == 0 {
 			continue
@@ -115,23 +129,25 @@ func onLinkInterface(addr netip.Addr) string {
 			continue
 		}
 		for _, a := range addrs {
-			ipNet, ok := a.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			prefix, err := netip.ParsePrefix(ipNet.String())
-			if err != nil {
-				continue
-			}
-			if prefix.Addr().Unmap() == addr {
-				return iface.Name
-			}
-			if containing == "" && prefix.Masked().Contains(addr) {
-				containing = iface.Name
+			if ipNet, ok := a.(*net.IPNet); ok {
+				if prefix, err := netip.ParsePrefix(ipNet.String()); err == nil {
+					links = append(links, link{iface.Name, netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits())})
+				}
 			}
 		}
 	}
-	return containing
+	return func(addr netip.Addr) string {
+		containing := ""
+		for _, l := range links {
+			if l.prefix.Addr() == addr {
+				return l.name
+			}
+			if containing == "" && l.prefix.Masked().Contains(addr) {
+				containing = l.name
+			}
+		}
+		return containing
+	}
 }
 
 // RequestSocketRebind tells the client the network changed (neko): the Run
@@ -156,8 +172,9 @@ func (c *Client) rebindTunnelSockets() {
 		return
 	}
 	fresh := make([]*net.UDPConn, 0, len(c.tunnelSlots))
+	remote := c.sessionResolver()
 	for range c.tunnelSlots {
-		conn, err := c.listenUDPProtected(context.Background(), "0.0.0.0:0")
+		conn, err := c.listenUDPProtected(context.Background(), "0.0.0.0:0", remote)
 		if err != nil {
 			for _, opened := range fresh {
 				_ = opened.Close()
@@ -212,8 +229,9 @@ func (c *Client) dialUDPResolver(ctx context.Context, resolverLabel string) (*ne
 
 // listenUDPProtected opens an unconnected UDP socket used to exchange tunnel
 // datagrams with upstream resolvers.
-func (c *Client) listenUDPProtected(ctx context.Context, address string) (*net.UDPConn, error) {
-	remote := c.sessionResolver()
+// remote is the address Control has it with (sessionResolver, once for the
+// pass), "" for address.
+func (c *Client) listenUDPProtected(ctx context.Context, address, remote string) (*net.UDPConn, error) {
 	if remote == "" {
 		remote = address
 	}

@@ -25,7 +25,7 @@ const nekoMark = 0x28
 func TestNekoControlEverySocket(t *testing.T) {
 	var mark atomic.Int32
 	mark.Store(nekoMark)
-	s := nekoMarkedSession(t, &mark, nil, nil)
+	s := nekoMarkedSession(t, &mark, nil, nil, nil)
 	s.echo()
 	s.stop()
 
@@ -50,7 +50,7 @@ func TestNekoNetworkChangedRebinds(t *testing.T) {
 	var mark atomic.Int32
 	mark.Store(nekoMark)
 	changed := make(chan struct{}, 1)
-	s := nekoMarkedSession(t, &mark, changed, nil)
+	s := nekoMarkedSession(t, &mark, changed, nil, nil)
 	s.echo()
 
 	s.access.Lock()
@@ -87,6 +87,44 @@ func TestNekoNetworkChangedRebinds(t *testing.T) {
 	}
 }
 
+// neko: a word that the network changed while the session's sockets open is not lost: they are opened anew after.
+func TestNekoNetworkChangedWhileOpening(t *testing.T) {
+	var mark atomic.Int32
+	mark.Store(nekoMark)
+	changed := make(chan struct{})
+	var unconnected atomic.Int32
+	// at the first unconnected socket (a dual-stack one, "udp6"; the resolvers' are "udp4"), the word, taken by the
+	// client before the socket opens
+	during := func(network string) error {
+		if network == "udp4" {
+			return nil
+		}
+		if unconnected.Add(1) == 1 {
+			select {
+			case changed <- struct{}{}:
+			case <-time.After(5 * time.Second):
+				return errors.New("the word not taken")
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		return nil
+	}
+	const workers = 2
+	s := nekoMarkedSession(t, &mark, changed, during, map[string]any{"RX_TX_WORKERS": workers})
+	s.echo()
+	if unconnected.Load() == 0 {
+		t.Skip("no dual-stack socket: no word was given")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for unconnected.Load() < 2*workers {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d unconnected sockets, none opened anew after the word", unconnected.Load())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	s.echo()
+}
+
 // neko: a session whose sockets cannot be opened (no route for a moment, between the session's init and its sockets)
 // is set up again after the init's backoff, not the end of the client.
 func TestNekoRuntimeStartRetried(t *testing.T) {
@@ -100,7 +138,7 @@ func TestNekoRuntimeStartRetried(t *testing.T) {
 		}
 		return nil
 	}
-	s := nekoMarkedSession(t, &mark, nil, refuse)
+	s := nekoMarkedSession(t, &mark, nil, refuse, nil)
 	s.echo()
 	s.stop()
 	if refused.Load() == 0 {
@@ -123,8 +161,9 @@ type nekoSession struct {
 }
 
 // nekoMarkedSession sets up the session: Control marks each socket with mark (as it is then), refuse may refuse one
-// by its network; changed is NetworkChanged.
-func nekoMarkedSession(t *testing.T, mark *atomic.Int32, changed <-chan struct{}, refuse func(network string) error) *nekoSession {
+// by its network; changed is NetworkChanged; config adds client config keys.
+func nekoMarkedSession(t *testing.T, mark *atomic.Int32, changed <-chan struct{}, refuse func(network string) error,
+	config map[string]any) *nekoSession {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	s := &nekoSession{t: t, cancel: cancel, done: make(chan error, 1), queries: map[int]int{}}
 	server := nekoServer(t, ctx)
@@ -157,6 +196,9 @@ func nekoMarkedSession(t *testing.T, mark *atomic.Int32, changed <-chan struct{}
 	conns := make(chan net.Conn)
 	options := nekoClientOptions(t, resolver, control, conns)
 	options.NetworkChanged = changed
+	for key, value := range config {
+		options.Config[key] = value
+	}
 	go func() {
 		s.done <- Run(ctx, options)
 	}()

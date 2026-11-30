@@ -313,9 +313,16 @@ func (c *Client) StartAsyncRuntime(parentCtx context.Context) error {
 	}()
 
 	// 3. Open dedicated UDP sockets for each RX/TX worker.
+	// neko: a word of a change of network before these sockets is taken by them; one while they open stays and
+	// opens them anew
+	select {
+	case <-c.rebindSignal:
+	default:
+	}
+	remote := c.sessionResolver()
 	conns := make([]*net.UDPConn, 0, c.tunnelRX_TX_Workers)
 	for i := 0; i < c.tunnelRX_TX_Workers; i++ {
-		conn, err := c.listenUDPProtected(runtimeCtx, "0.0.0.0:0")
+		conn, err := c.listenUDPProtected(runtimeCtx, "0.0.0.0:0", remote)
 		if err != nil {
 			for _, opened := range conns {
 				_ = opened.Close()
@@ -332,11 +339,6 @@ func (c *Client) StartAsyncRuntime(parentCtx context.Context) error {
 	for i, conn := range conns {
 		c.tunnelSlots[i] = new(atomic.Pointer[net.UDPConn])
 		c.tunnelSlots[i].Store(conn)
-	}
-	// these sockets are new: a word of a change before them is taken
-	select {
-	case <-c.rebindSignal:
-	default:
 	}
 
 	c.log.Infof("\U0001F4E1 <cyan>Async Runtime Initialized: <green>%d RX/TX Workers</green>, <green>%d Processors</green></cyan>",
