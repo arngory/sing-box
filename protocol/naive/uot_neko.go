@@ -31,7 +31,10 @@ import (
 // through a queue instead (bufferedStreamConn): a packet waits there while a write is in flight, and the next write
 // takes all that waits, up to uotWriteSize. UoT is a stream, so packets joined into one write reach the node as they
 // were written. The queue holds no more than uotWriteQueueSize bytes and uotWriteQueueDelay: a packet beyond either
-// is dropped, as a full socket drops one, not held for seconds. A Write returns once its packet is queued, so a write
+// is dropped, as a full socket drops one, not held for seconds. The delay counts from the end of the stream's first
+// write at the earliest: that write waits for the stream to open (a cold session's TCP and TLS, a free stream of the
+// connection), and what the app sends meanwhile (QUIC's next packets after its Initial, a game's first ones) is not
+// late, only early. A Write returns once its packet is queued, so a write
 // of the stream that failed is told by the next Write, which reopens the stream as before (reopeningUoTConn).
 //
 // The node ends a UoT stream that carried nothing for a while (two minutes on raycontrol's). The socket the app holds
@@ -52,8 +55,8 @@ const (
 	uotWriteSize = 65535
 	// uotWriteQueueSize: the bytes waiting for a write of the stream; a packet beyond them is dropped
 	uotWriteQueueSize = 256 << 10
-	// uotWriteQueueDelay: how long a packet waits for a write of the stream; one that waited longer is dropped, and a
-	// Close waits as long for what the queue holds to go
+	// uotWriteQueueDelay: how long a packet waits for a write of the stream, counted from the end of its first write at
+	// the earliest; one that waited longer is dropped, and a Close waits as long for what the queue holds to go
 	uotWriteQueueDelay = 100 * time.Millisecond
 )
 
@@ -86,8 +89,9 @@ type bufferedStreamConn struct {
 	// writeErr: the stream failed a write; every later write tells it
 	writeErr    error
 	writeClosed bool
-	// started: the first write was taken (it carries UoT's request, and is never dropped)
-	started bool
+	// opened: when the stream's first write ended (the stream was open); zero before, and nothing is dropped for its
+	// age until then. The first write, with UoT's request, goes to an empty queue and is taken at once: no limit drops it
+	opened time.Time
 	// dropped: packets the queue dropped
 	dropped    int
 	queueSize  int
@@ -99,8 +103,6 @@ type bufferedStreamConn struct {
 type queuedWrite struct {
 	buffer *buf.Buffer
 	queued time.Time
-	// keep: never dropped (the request is in it)
-	keep bool
 }
 
 var _ N.VectorisedWriter = (*bufferedStreamConn)(nil)
@@ -202,8 +204,7 @@ func (c *bufferedStreamConn) enqueue(buffer *buf.Buffer) error {
 		c.dropped++
 		return nil
 	}
-	c.queue = append(c.queue, queuedWrite{buffer: buffer, queued: c.now(), keep: !c.started})
-	c.started = true
+	c.queue = append(c.queue, queuedWrite{buffer: buffer, queued: c.now()})
 	c.queued += buffer.Len()
 	if !c.writing {
 		c.writing = true
@@ -216,8 +217,9 @@ func (c *bufferedStreamConn) enqueue(buffer *buf.Buffer) error {
 // writeQueue writes the stream until the queue is empty or a write failed.
 func (c *bufferedStreamConn) writeQueue(done chan struct{}) {
 	defer close(done)
+	wrote := false
 	for {
-		batch, length := c.nextWrite()
+		batch, length := c.nextWrite(wrote)
 		if batch == nil {
 			return
 		}
@@ -241,18 +243,24 @@ func (c *bufferedStreamConn) writeQueue(done chan struct{}) {
 			c.writeAccess.Unlock()
 			return
 		}
+		wrote = true
 	}
 }
 
 // nextWrite takes what the next write of the stream carries: the packets at the head of the queue, up to uotWriteSize
-// (one at least), after it dropped those that waited longer than queueDelay. Nil: the goroutine ends.
-func (c *bufferedStreamConn) nextWrite() ([]*buf.Buffer, int) {
+// (one at least), after it dropped those that waited longer than queueDelay since they were queued or since the
+// stream opened, whichever came later. wrote: the last write of the stream went through. Nil: the goroutine ends.
+func (c *bufferedStreamConn) nextWrite(wrote bool) ([]*buf.Buffer, int) {
 	c.writeAccess.Lock()
 	defer c.writeAccess.Unlock()
 	if c.writeErr == nil {
-		stale := c.now().Add(-c.queueDelay)
+		now := c.now()
+		if wrote && c.opened.IsZero() {
+			c.opened = now
+		}
+		stale := now.Add(-c.queueDelay)
 		skip := 0
-		for skip < len(c.queue) && !c.queue[skip].keep && c.queue[skip].queued.Before(stale) {
+		for !c.opened.IsZero() && c.opened.Before(stale) && skip < len(c.queue) && c.queue[skip].queued.Before(stale) {
 			c.queued -= c.queue[skip].buffer.Len()
 			c.queue[skip].buffer.Release()
 			c.dropped++

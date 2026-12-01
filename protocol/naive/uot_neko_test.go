@@ -339,39 +339,63 @@ func TestNekoUoTWriteQueueFull(t *testing.T) {
 	}
 }
 
-// TestNekoUoTWriteQueueDelay: a packet that waited longer than the queue's delay is dropped when the write comes;
-// the first write, with UoT's request in it, never is.
+// TestNekoUoTWriteQueueDelay: once the stream is open, a packet that waited longer than the queue's delay is dropped
+// when the write comes.
 func TestNekoUoTWriteQueueDelay(t *testing.T) {
 	const size = 100
 	stream := newWriteStream(0, true)
 	conn := newBufferedStreamConn(stream)
-	// the first packet is queued at base, and a second later the goroutine takes it: it is kept however long it
-	// waited
-	var clock, calls atomic.Int64
+	var clock atomic.Int64
 	base := time.Now()
-	conn.now = func() time.Time {
-		if calls.Add(1) == 1 {
-			return base
-		}
-		return base.Add(time.Second + time.Duration(clock.Load()))
-	}
+	conn.now = func() time.Time { return base.Add(time.Duration(clock.Load())) }
 	client := uotClientOver(t, conn)
 
 	writePackets(t, client, 0, 1, size)
 	stream.awaitWrite(t)
-	writePackets(t, client, 1, 4, size)
+	stream.release(t) // the stream is open
+	writePackets(t, client, 1, 2, size)
+	stream.awaitWrite(t)
+	writePackets(t, client, 2, 5, size)
 	clock.Add(int64(conn.queueDelay + time.Millisecond))
-	writePackets(t, client, 4, 6, size)
+	writePackets(t, client, 5, 7, size)
 	stream.release(t)
 	stream.awaitWrite(t)
 	stream.release(t)
 	conn.Close()
-	want := []int{0, 4, 5}
+	want := []int{0, 1, 5, 6}
 	if got := decodeUoTStream(t, stream.bytes(), size); !slices.Equal(got, want) {
-		t.Fatalf("the stream carried %v, want %v (1 to 3 waited too long)", got, want)
+		t.Fatalf("the stream carried %v, want %v (2 to 4 waited too long)", got, want)
 	}
 	if conn.dropped != 3 {
 		t.Errorf("dropped %d, want 3", conn.dropped)
+	}
+}
+
+// TestNekoUoTWriteQueueColdStream: the first write waits for the stream to open (here 300 ms, a cold session on a
+// mobile network); what the app sends meanwhile is not dropped for its age, and reaches the node behind it.
+func TestNekoUoTWriteQueueColdStream(t *testing.T) {
+	const size = 1200
+	stream := newWriteStream(0, true)
+	conn := newBufferedStreamConn(stream)
+	client := uotClientOver(t, conn)
+	writePackets(t, client, 0, 1, size)
+	stream.awaitWrite(t)
+	for i := 1; i < 30; i++ {
+		writePackets(t, client, i, i+1, size)
+		time.Sleep(10 * time.Millisecond)
+	}
+	if waited := 30 * 10 * time.Millisecond; waited <= 2*conn.queueDelay {
+		t.Fatalf("the first write waits %s, not long past the queue's delay (%s)", waited, conn.queueDelay)
+	}
+	stream.release(t)
+	stream.awaitWrite(t)
+	stream.release(t)
+	conn.Close()
+	if got := decodeUoTStream(t, stream.bytes(), size); !slices.Equal(got, sequence(0, 30)) {
+		t.Fatalf("the stream carried %v, want 0 to 29", got)
+	}
+	if conn.dropped != 0 {
+		t.Errorf("dropped %d while the stream opened", conn.dropped)
 	}
 }
 
