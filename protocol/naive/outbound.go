@@ -422,7 +422,7 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 // uotPacketConn is uot.Client's socket over naive streams that it reopens after the node ended one (neko,
-// uot_neko.go): each stream read through a buffer (naiveDialer).
+// uot_neko.go): each stream read through a buffer and written through a queue (naiveDialer).
 func (h *Outbound) uotPacketConn(ctx context.Context, isConnect bool, destination M.Socksaddr) (*reopeningUoTConn, error) {
 	return newReopeningUoTConn(ctx, h.logger, isConnect, destination, func() (*uot.Conn, error) {
 		streamConn, err := h.uotClient.Dialer.DialContext(ctx, N.NetworkTCP, uot.RequestDestination(h.uotClient.Version))
@@ -515,8 +515,9 @@ type naiveDialer struct {
 	*cronet.NaiveClient
 }
 
-// DialContext opens the stream UoT goes over (uot.Client's Dialer), read through a buffer: a read of cronet's stream
-// is a trip to Chromium's network thread, and uot.Conn reads a packet in several small ones (neko, uot_neko.go).
+// DialContext opens the stream UoT goes over (uot.Client's Dialer), read through a buffer and written through a queue:
+// a read of cronet's stream is a trip to Chromium's network thread, and uot.Conn reads a packet in several small ones;
+// a write is one too, and the next waits for it (neko, uot_neko.go).
 func (d *naiveDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	conn, err := d.NaiveClient.DialEarly(ctx, destination)
 	if err != nil {
