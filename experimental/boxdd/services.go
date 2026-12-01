@@ -61,12 +61,35 @@ type Host interface {
 	// StartedService runs the core: its RunningInstance is the core running now, or nil.
 	StartedService() *daemon.StartedService
 	Logger() log.ContextLogger
+	// Caller is the caller of ctx (a method's of the added service, or its stream's context) as the daemon verified it
+	// from the call's transport, as its own policy takes it: never from the request or its metadata. Unauthenticated
+	// when the transport named no one.
+	Caller(ctx context.Context) (Caller, error)
+	// UserDirectory is a user's own directory in the daemon's working directory, where the daemon keeps that user's
+	// config and start options: <working directory>/users/<sha256 of the user's id>. A service keeps its data for the
+	// user in a directory of its own inside it. Only the daemon writes there: the working directory is root's alone
+	// on Linux (0700) and SYSTEM's and the administrators' on Windows (its DACL, inherited), so no user can put a link
+	// in the path the daemon then follows. Not made here: the service makes its directory 0700 itself.
+	UserDirectory(userID string) string
 	// StartService starts or reloads the core with a config for the caller of ctx, as DesktopService.StartService
 	// does with no options: the caller becomes the daemon's owner, the stored start options stay, and the config is
 	// kept for the daemon's next start. With a systemProxy, that is the owner's system proxy while the core runs, as a
 	// TUN's platform.http_proxy is (SystemProxy). PermissionDenied when another user owns the daemon; the core's own
 	// error for a config it refuses. It takes the lifecycle lock: a method that calls it is not PolicyOwner's.
 	StartService(ctx context.Context, configContent string, systemProxy *SystemProxy) error
+}
+
+// Caller is who called an added service's method, as the daemon verified it.
+type Caller struct {
+	// UserID is the user as the daemon's own policy (the owner's check) takes it: on Linux the uid, in decimal, of the
+	// socket's peer (SO_PEERCRED); on Windows the SID of the token of the client the pipe verified; "local" in
+	// development mode.
+	UserID string
+	// Directory is the user's own directory in the daemon's working directory (Host.UserDirectory).
+	Directory string
+	// Development: the call came without transport credentials, which the daemon takes for the user "local": in
+	// development mode (--listen, TCP) any process that reaches the address, no one verified.
+	Development bool
 }
 
 // SystemProxy is a system proxy a core's start asks for, as a TUN's platform.http_proxy (an HTTP proxy of the
@@ -147,6 +170,33 @@ func (d *Daemon) StartedService() *daemon.StartedService {
 
 func (d *Daemon) Logger() log.ContextLogger {
 	return d.logger
+}
+
+func (d *Daemon) Caller(ctx context.Context) (Caller, error) {
+	return callerFromContext(ctx)
+}
+
+// callerFromContext is the caller of ctx as peerIdentityFromContext has it: the identity the transport credentials
+// put in the peer's AuthInfo at the handshake, else the platform's fallback (development mode's "local"); nothing of
+// the request's.
+func callerFromContext(ctx context.Context) (Caller, error) {
+	identity, err := peerIdentityFromContext(ctx)
+	if err != nil {
+		return Caller{}, status.Error(codes.Unauthenticated, err.Error())
+	}
+	if identity.UserID == "" {
+		return Caller{}, status.Error(codes.Unauthenticated, "the caller has no user")
+	}
+	_, verified := peerAuthInfoFromContext(ctx)
+	return Caller{
+		UserID:      identity.UserID,
+		Directory:   userWorkingDirectory(identity.UserID),
+		Development: !verified,
+	}, nil
+}
+
+func (d *Daemon) UserDirectory(userID string) string {
+	return userWorkingDirectory(userID)
 }
 
 func (d *Daemon) StartService(ctx context.Context, configContent string, systemProxy *SystemProxy) error {

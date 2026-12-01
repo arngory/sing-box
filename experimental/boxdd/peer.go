@@ -39,6 +39,17 @@ func peerIdentityFromContext(ctx context.Context) (peerIdentity, error) {
 	return authInfo.identity, nil
 }
 
+// niko: peerAuthInfoFromContext is the identity the transport credentials verified, false without one (development
+// mode's fallback, services.go's Caller.Development).
+func peerAuthInfoFromContext(ctx context.Context) (*peerAuthInfo, bool) {
+	peerInfo, loaded := peer.FromContext(ctx)
+	if !loaded || peerInfo.AuthInfo == nil {
+		return nil, false
+	}
+	authInfo, loaded := peerInfo.AuthInfo.(*peerAuthInfo)
+	return authInfo, loaded
+}
+
 var _ credentials.AuthInfo = (*peerAuthInfo)(nil)
 
 type peerConnection interface {
