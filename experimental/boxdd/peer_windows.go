@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -360,6 +361,25 @@ func validateWorkerProcessRole(process windows.Handle, parentProcessID uint32) e
 	arguments, err := processCommandLine(process)
 	if err != nil {
 		return E.Cause(err, "query sing-box worker command line")
+	}
+	return validateWorkerArguments(arguments, parentProcessID)
+}
+
+func validateWorkerArguments(arguments []string, parentProcessID uint32) error {
+	// niko: the window's worker over AF_UNIX (worker_unix_relay_windows.go), its socket the only endpoint; the worker
+	// itself checks where it listens and who connects
+	if len(arguments) == 6 &&
+		arguments[1] == "worker" &&
+		arguments[2] == "--daemon-relay-unix-socket" &&
+		arguments[4] == "--parent-pid" {
+		if !filepath.IsAbs(arguments[3]) {
+			return E.New("sing-box worker has an invalid socket path")
+		}
+		commandParentProcessID, err := strconv.ParseUint(arguments[5], 10, 32)
+		if err != nil || uint32(commandParentProcessID) != parentProcessID {
+			return E.New("sing-box worker has an invalid parent process ID")
+		}
+		return nil
 	}
 	if len(arguments) != 8 ||
 		arguments[1] != "worker" ||

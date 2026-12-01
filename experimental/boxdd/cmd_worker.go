@@ -17,9 +17,10 @@ import (
 )
 
 var (
-	workerSocketPath            string
-	workerDaemonRelaySocketPath string
-	workerParentProcessID       uint32
+	workerSocketPath                string
+	workerDaemonRelaySocketPath     string
+	workerDaemonRelayUnixSocketPath string
+	workerParentProcessID           uint32
 )
 
 type workerParent interface {
@@ -41,11 +42,22 @@ var commandWorker = &cobra.Command{
 func init() {
 	commandWorker.Flags().StringVar(&workerSocketPath, "socket", "", "listen on the specified unix domain socket path, or named pipe path on Windows")
 	commandWorker.Flags().StringVar(&workerDaemonRelaySocketPath, "daemon-relay-socket", "", "relay the authenticated Windows daemon connection on the specified named pipe path")
+	commandWorker.Flags().StringVar(&workerDaemonRelayUnixSocketPath, "daemon-relay-unix-socket", "", "relay the authenticated Windows daemon connection on the specified unix domain socket path, alone, with a secret from stdin")
 	commandWorker.Flags().Uint32Var(&workerParentProcessID, "parent-pid", 0, "expected application parent process ID")
 	mainCommand.AddCommand(commandWorker)
 }
 
 func runWorker() error {
+	// niko: the window's relay over AF_UNIX (worker_unix_relay_windows.go), the worker's only endpoint then
+	if workerDaemonRelayUnixSocketPath != "" {
+		if workerSocketPath != "" || workerDaemonRelaySocketPath != "" {
+			return E.New("--daemon-relay-unix-socket is the worker's only endpoint")
+		}
+		if workerParentProcessID == 0 {
+			return E.New("missing --parent-pid")
+		}
+		return runUnixRelayWorker(workerDaemonRelayUnixSocketPath, workerParentProcessID)
+	}
 	if workerSocketPath == "" {
 		return E.New("missing --socket")
 	}
