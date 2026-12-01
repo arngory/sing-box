@@ -1,9 +1,11 @@
 package boxdd
 
 import (
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 
 	C "github.com/sagernet/sing-box/constant"
@@ -71,7 +73,30 @@ func prepareWorkingDirectory() error {
 	return nil
 }
 
+// validateListenAddress: development mode (--listen) checks no caller, so it listens on this machine's loopback alone,
+// 127.0.0.1 or ::1 with a port, never on another address or a name (niko; upstream only warns).
+func validateListenAddress(address string) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return E.Cause(err, "--listen ", address)
+	}
+	if host != "127.0.0.1" && host != "::1" {
+		return E.New("--listen takes 127.0.0.1:<port> or [::1]:<port> alone, development mode checks no caller: ", address)
+	}
+	_, err = strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return E.New("--listen: invalid port: ", address)
+	}
+	return nil
+}
+
 func run() error {
+	if listenAddress != "" {
+		err := validateListenAddress(listenAddress)
+		if err != nil {
+			return err
+		}
+	}
 	handled, err := runService()
 	if handled {
 		return err
