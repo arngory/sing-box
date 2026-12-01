@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -81,12 +82,18 @@ func TestUnixRelayListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, entry := range strings.Split(strings.TrimPrefix(descriptor.String(), "D:P"), ")") {
-		if entry == "" {
-			continue
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index := uint32(0); index < uint32(dacl.AceCount); index++ {
+		var entry *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, index, &entry); err != nil {
+			t.Fatal(err)
 		}
-		if !strings.HasSuffix(entry, ";"+userID.String()) && !strings.HasSuffix(entry, ";"+ownerID.String()) {
-			t.Fatalf("the directory is given to another: %s", descriptor)
+		entryID := (*windows.SID)(unsafe.Pointer(&entry.SidStart))
+		if !entryID.Equals(userID) && !entryID.Equals(ownerID) {
+			t.Fatalf("the directory is given to another, %s: %s", entryID, descriptor)
 		}
 	}
 
