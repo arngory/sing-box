@@ -60,22 +60,26 @@ func newLossyNode(t *testing.T, arrives ...Carrier) *lossyNode {
 	t.Helper()
 	var udp net.PacketConn
 	var tcp net.Listener
-	// one port number for both: the slot port of a range of one
-	for range 20 {
+	// one port number for both: the slot port of a range of one. TCP's ephemeral port first: on Windows a UDP
+	// ephemeral port may lie in a range excluded for TCP (Hyper-V's reservations on CI runners), and twenty UDP
+	// ports in a row did (CI, the Windows job); a TCP ephemeral port is never in TCP's own excluded ranges
+	var lastErr error
+	for range 100 {
 		var err error
-		udp, err = net.ListenPacket("udp", "127.0.0.1:0")
+		tcp, err = net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		tcp, err = net.Listen("tcp", udp.LocalAddr().String())
+		udp, err = net.ListenPacket("udp", tcp.Addr().String())
 		if err == nil {
 			break
 		}
-		udp.Close()
+		lastErr = err
+		tcp.Close()
 		udp = nil
 	}
 	if udp == nil {
-		t.Fatal("no port free for both UDP and TCP")
+		t.Fatal("no port free for both UDP and TCP: ", lastErr)
 	}
 	t.Cleanup(func() { udp.Close(); tcp.Close() })
 	node := &lossyNode{opened: make(chan struct{}), timeout: 5 * time.Second}
