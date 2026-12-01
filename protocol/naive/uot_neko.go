@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -24,6 +25,18 @@ import (
 // socket got some 900 packets a second whatever their size: about 9 Mbit/s down on a 30 Mbit/s path. The stream is
 // read through a buffer instead (bufferedStreamConn): one trip brings what the stream has, up to uotReadBufferSize.
 //
+// Writes went the same way: cronet takes the next write of a stream only after the last one completed, a trip to the
+// network thread and back (some 400 µs on a real path), so a socket sent at most 2–3 thousand packets a second up,
+// whatever their size, and the packets behind waited in the app's queue until it overflowed. The stream is written
+// through a queue instead (bufferedStreamConn): a packet waits there while a write is in flight, and the next write
+// takes all that waits, up to uotWriteSize. UoT is a stream, so packets joined into one write reach the node as they
+// were written. The queue holds no more than uotWriteQueueSize bytes and uotWriteQueueDelay: a packet beyond either
+// is dropped, as a full socket drops one, not held for seconds. The delay counts from the end of the stream's first
+// write at the earliest: that write waits for the stream to open (a cold session's TCP and TLS, a free stream of the
+// connection), and what the app sends meanwhile (QUIC's next packets after its Initial, a game's first ones) is not
+// late, only early. A Write returns once its packet is queued, so a write
+// of the stream that failed is told by the next Write, which reopens the stream as before (reopeningUoTConn).
+//
 // The node ends a UoT stream that carried nothing for a while (two minutes on raycontrol's). The socket the app holds
 // stays (reopeningUoTConn): the next write opens a new stream, and reads go on from it. A stream that ended before it
 // carried anything and before uotReopenMinAge is a refusal or a node that is not there: its error is the socket's.
@@ -38,10 +51,18 @@ const (
 	// uotReopenMinAge: a stream that brought no packet is taken for an idle one the node ended only after this long;
 	// before, its end is the socket's error
 	uotReopenMinAge = 30 * time.Second
+	// uotWriteSize: what one write of the stream takes from the queue at most (naive's chunk: a write past it is two)
+	uotWriteSize = 65535
+	// uotWriteQueueSize: the bytes waiting for a write of the stream; a packet beyond them is dropped
+	uotWriteQueueSize = 256 << 10
+	// uotWriteQueueDelay: how long a packet waits for a write of the stream, counted from the end of its first write at
+	// the earliest; one that waited longer is dropped, and a Close waits as long for what the queue holds to go
+	uotWriteQueueDelay = 100 * time.Millisecond
 )
 
-// bufferedStreamConn reads its stream through a buffer; writes go to the stream as they are. Its reader is never
-// replaced by the one under it (ReaderReplaceable): what the buffer holds would be lost.
+// bufferedStreamConn reads its stream through a buffer and writes it through a queue. Neither its reader nor its writer
+// is ever replaced by the stream under it (ReaderReplaceable, WriterReplaceable): what the buffer holds would be lost,
+// and writes would pass the queue.
 //
 // The buffer follows the stream: a read starts with uotIdleBufferSize; one that fills the buffer whole takes
 // uotReadBufferSize the next time, and one that brings no more than uotIdleBufferSize goes back to the small one, so
@@ -55,10 +76,45 @@ type bufferedStreamConn struct {
 	size int
 	// err: what the stream said along with the last bytes it brought, told once they are read
 	err error
+
+	// The write queue. Each Write (WriteVectorised) is a whole write of uot.Conn: a packet, the first one with UoT's
+	// request; one goroutine writes the stream while the queue holds something, and ends once it is empty.
+	writeAccess sync.Mutex
+	queue       []queuedWrite
+	// queued: the bytes in queue
+	queued int
+	// writing: the goroutine that writes runs; writerDone is closed when it ends
+	writing    bool
+	writerDone chan struct{}
+	// writeErr: the stream failed a write; every later write tells it
+	writeErr    error
+	writeClosed bool
+	// opened: when the stream's first write ended (the stream was open); zero before, and nothing is dropped for its
+	// age until then. The first write, with UoT's request, goes to an empty queue and is taken at once: no limit drops it
+	opened time.Time
+	// dropped: packets the queue dropped
+	dropped    int
+	queueSize  int
+	queueDelay time.Duration
+	now        func() time.Time
 }
 
+// queuedWrite is one write of uot.Conn waiting for the stream.
+type queuedWrite struct {
+	buffer *buf.Buffer
+	queued time.Time
+}
+
+var _ N.VectorisedWriter = (*bufferedStreamConn)(nil)
+
 func newBufferedStreamConn(conn net.Conn) *bufferedStreamConn {
-	return &bufferedStreamConn{Conn: conn, size: uotIdleBufferSize}
+	return &bufferedStreamConn{
+		Conn:       conn,
+		size:       uotIdleBufferSize,
+		queueSize:  uotWriteQueueSize,
+		queueDelay: uotWriteQueueDelay,
+		now:        time.Now,
+	}
 }
 
 func (c *bufferedStreamConn) Read(p []byte) (int, error) {
@@ -107,6 +163,173 @@ func (c *bufferedStreamConn) release() error {
 	return c.err
 }
 
+// Write queues p for the stream: it returns once p is in the queue (or dropped from a full one), with the error of a
+// write of the stream that failed before.
+func (c *bufferedStreamConn) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	buffer := buf.NewSize(len(p))
+	common.Must1(buffer.Write(p))
+	if err := c.enqueue(buffer); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// WriteVectorised queues the buffers as one write, as Write does, and releases them.
+func (c *bufferedStreamConn) WriteVectorised(buffers []*buf.Buffer) error {
+	defer buf.ReleaseMulti(buffers)
+	length := buf.LenMulti(buffers)
+	if length == 0 {
+		return nil
+	}
+	buffer := buf.NewSize(length)
+	buf.CopyMulti(buffer.Extend(length), buffers)
+	return c.enqueue(buffer)
+}
+
+func (c *bufferedStreamConn) enqueue(buffer *buf.Buffer) error {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	switch {
+	case c.writeErr != nil:
+		buffer.Release()
+		return c.writeErr
+	case c.writeClosed:
+		buffer.Release()
+		return net.ErrClosed
+	case c.queued > 0 && c.queued+buffer.Len() > c.queueSize:
+		buffer.Release()
+		c.dropped++
+		return nil
+	}
+	c.queue = append(c.queue, queuedWrite{buffer: buffer, queued: c.now()})
+	c.queued += buffer.Len()
+	if !c.writing {
+		c.writing = true
+		c.writerDone = make(chan struct{})
+		go c.writeQueue(c.writerDone)
+	}
+	return nil
+}
+
+// writeQueue writes the stream until the queue is empty or a write failed.
+func (c *bufferedStreamConn) writeQueue(done chan struct{}) {
+	defer close(done)
+	wrote := false
+	for {
+		batch, length := c.nextWrite(wrote)
+		if batch == nil {
+			return
+		}
+		var err error
+		if len(batch) == 1 {
+			_, err = c.Conn.Write(batch[0].Bytes())
+		} else {
+			buffer := buf.NewSize(length)
+			for _, part := range batch {
+				common.Must1(buffer.Write(part.Bytes()))
+			}
+			_, err = c.Conn.Write(buffer.Bytes())
+			buffer.Release()
+		}
+		buf.ReleaseMulti(batch)
+		if err != nil {
+			c.writeAccess.Lock()
+			c.writeErr = err
+			c.releaseQueueLocked()
+			c.writing = false
+			c.writeAccess.Unlock()
+			return
+		}
+		wrote = true
+	}
+}
+
+// nextWrite takes what the next write of the stream carries: the packets at the head of the queue, up to uotWriteSize
+// (one at least), after it dropped those that waited longer than queueDelay since they were queued or since the
+// stream opened, whichever came later. wrote: the last write of the stream went through. Nil: the goroutine ends.
+func (c *bufferedStreamConn) nextWrite(wrote bool) ([]*buf.Buffer, int) {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	if c.writeErr == nil {
+		now := c.now()
+		if wrote && c.opened.IsZero() {
+			c.opened = now
+		}
+		stale := now.Add(-c.queueDelay)
+		skip := 0
+		for !c.opened.IsZero() && c.opened.Before(stale) && skip < len(c.queue) && c.queue[skip].queued.Before(stale) {
+			c.queued -= c.queue[skip].buffer.Len()
+			c.queue[skip].buffer.Release()
+			c.dropped++
+			skip++
+		}
+		take, length := 0, 0
+		for skip+take < len(c.queue) {
+			next := c.queue[skip+take].buffer.Len()
+			if take > 0 && length+next > uotWriteSize {
+				break
+			}
+			take++
+			length += next
+		}
+		if take > 0 {
+			batch := make([]*buf.Buffer, take)
+			for i := range batch {
+				batch[i] = c.queue[skip+i].buffer
+			}
+			c.queued -= length
+			c.shiftQueueLocked(skip + take)
+			return batch, length
+		}
+		c.shiftQueueLocked(skip)
+	}
+	c.writing = false
+	return nil, 0
+}
+
+func (c *bufferedStreamConn) shiftQueueLocked(n int) {
+	left := copy(c.queue, c.queue[n:])
+	clear(c.queue[left:])
+	c.queue = c.queue[:left]
+}
+
+func (c *bufferedStreamConn) releaseQueueLocked() {
+	for _, write := range c.queue {
+		write.buffer.Release()
+	}
+	clear(c.queue)
+	c.queue = c.queue[:0]
+	c.queued = 0
+}
+
+// Close lets what the queue holds go to the stream for queueDelay at most, then closes the stream: a write in flight
+// ends with it, and what is left in the queue is dropped.
+func (c *bufferedStreamConn) Close() error {
+	c.writeAccess.Lock()
+	c.writeClosed = true
+	var done chan struct{}
+	if c.writing {
+		done = c.writerDone
+	}
+	c.writeAccess.Unlock()
+	if done != nil {
+		timer := time.NewTimer(c.queueDelay)
+		select {
+		case <-done:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+	err := c.Conn.Close()
+	c.writeAccess.Lock()
+	c.releaseQueueLocked()
+	c.writeAccess.Unlock()
+	return err
+}
+
 func (c *bufferedStreamConn) Upstream() any {
 	return c.Conn
 }
@@ -116,7 +339,7 @@ func (c *bufferedStreamConn) ReaderReplaceable() bool {
 }
 
 func (c *bufferedStreamConn) WriterReplaceable() bool {
-	return true
+	return false
 }
 
 // uotStream is one stream of a reopeningUoTConn.

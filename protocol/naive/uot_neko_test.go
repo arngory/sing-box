@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/logger"
@@ -105,20 +106,385 @@ func TestNekoUoTReadBuffer(t *testing.T) {
 	}
 }
 
-// TestNekoUoTBufferedWritesPassThrough: writes go to the stream as they are, the buffer only reads.
-func TestNekoUoTBufferedWritesPassThrough(t *testing.T) {
-	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
-	conn := newBufferedStreamConn(client)
-	go conn.Write([]byte("ping"))
-	got := make([]byte, 4)
-	server.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, err := io.ReadFull(server, got); err != nil || string(got) != "ping" {
-		t.Fatalf("server read %q, %v", got, err)
+// writeStream stands for cronet's stream on the way up: a Write returns once the stream took it, a trip to another
+// thread and back (delay), or, with hold, once the test lets it (or the stream is closed).
+type writeStream struct {
+	net.Conn
+	delay   time.Duration
+	hold    chan struct{}
+	closed  chan struct{}
+	closing sync.Once
+	// entered: a Write started (with hold)
+	entered chan struct{}
+	writes  atomic.Int64
+	access  sync.Mutex
+	written bytes.Buffer
+	err     error
+}
+
+func newWriteStream(delay time.Duration, hold bool) *writeStream {
+	s := &writeStream{delay: delay, closed: make(chan struct{}), entered: make(chan struct{}, 1024)}
+	if hold {
+		s.hold = make(chan struct{})
 	}
-	if conn.ReaderReplaceable() {
-		t.Error("the buffered reader must not be replaced by the stream under it")
+	return s
+}
+
+func (s *writeStream) Write(p []byte) (int, error) {
+	s.writes.Add(1)
+	if s.hold != nil {
+		s.entered <- struct{}{}
+		select {
+		case <-s.hold:
+		case <-s.closed:
+			return 0, net.ErrClosed
+		}
+	}
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
+	s.access.Lock()
+	defer s.access.Unlock()
+	if s.err != nil {
+		return 0, s.err
+	}
+	select {
+	case <-s.closed:
+		return 0, net.ErrClosed
+	default:
+	}
+	return s.written.Write(p)
+}
+
+func (s *writeStream) Close() error {
+	s.closing.Do(func() { close(s.closed) })
+	return nil
+}
+
+func (s *writeStream) bytes() []byte {
+	s.access.Lock()
+	defer s.access.Unlock()
+	return bytes.Clone(s.written.Bytes())
+}
+
+// release lets the Write that waits go on.
+func (s *writeStream) release(t *testing.T) {
+	t.Helper()
+	select {
+	case s.hold <- struct{}{}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no write of the stream waits")
+	}
+}
+
+func (s *writeStream) awaitWrite(t *testing.T) {
+	t.Helper()
+	select {
+	case <-s.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no write of the stream in 5 s")
+	}
+}
+
+// uotPacket is packet i of a test: its number, then filler up to size.
+func uotPacket(i, size int) *buf.Buffer {
+	buffer := buf.NewSize(size)
+	binary.BigEndian.PutUint32(buffer.Extend(4), uint32(i))
+	common.Must(buffer.WriteZeroN(size - 4))
+	return buffer
+}
+
+// decodeUoTStream reads what a client wrote to a UoT stream as the node does: the request, then packets. It says
+// which packets came, in their order, and fails the test on one that is not whole.
+func decodeUoTStream(t *testing.T, stream []byte, size int) []int {
+	t.Helper()
+	reader := bytes.NewReader(stream)
+	request, err := uot.ReadRequest(reader)
+	if err != nil {
+		t.Fatalf("the request: %v", err)
+	}
+	if request.Destination != uotTestDestination {
+		t.Fatalf("the request's destination %s", request.Destination)
+	}
+	serverConn := uot.NewConn(&readOnlyConn{Reader: reader}, *request)
+	var got []int
+	for reader.Len() > 0 {
+		buffer := buf.New()
+		destination, err := serverConn.ReadPacket(buffer)
+		if err != nil {
+			t.Fatalf("packet after %v: %v", got, err)
+		}
+		if destination != uotTestDestination || buffer.Len() != size {
+			t.Fatalf("packet after %v: %d bytes to %s", got, buffer.Len(), destination)
+		}
+		index := int(binary.BigEndian.Uint32(buffer.Bytes()))
+		if !bytes.Equal(buffer.Bytes()[4:], make([]byte, size-4)) {
+			t.Fatalf("packet %d is not whole", index)
+		}
+		got = append(got, index)
+		buffer.Release()
+	}
+	return got
+}
+
+type readOnlyConn struct {
+	net.Conn
+	io.Reader
+}
+
+func (c *readOnlyConn) Read(p []byte) (int, error) { return c.Reader.Read(p) }
+
+// uotClientOver is the outbound's UoT socket over one stream (uot.Client's early request).
+func uotClientOver(t *testing.T, stream net.Conn) *uot.Conn {
+	t.Helper()
+	client := &uot.Client{Version: uot.Version}
+	conn, err := client.DialEarlyConn(stream, false, uotTestDestination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+func writePackets(t *testing.T, conn *uot.Conn, from, to, size int) {
+	t.Helper()
+	for i := from; i < to; i++ {
+		if err := conn.WritePacket(uotPacket(i, size), uotTestDestination); err != nil {
+			t.Fatalf("packet %d: %v", i, err)
+		}
+	}
+}
+
+func sequence(from, to int) []int {
+	var s []int
+	for i := from; i < to; i++ {
+		s = append(s, i)
+	}
+	return s
+}
+
+// TestNekoUoTWriteQueue: through the queue a packet no longer costs a write of the stream: packets that come while a
+// write is in flight go in the next one, whole and in order. Each write of the slow stream sleeps 100 µs at least, as
+// cronet's write waits for the network thread to complete the last one. The test holds to the count of writes; the
+// packets a second it logs depend on how long the timer really sleeps.
+func TestNekoUoTWriteQueue(t *testing.T) {
+	const (
+		count = 500
+		size  = 1200
+		delay = 100 * time.Microsecond
+	)
+	direct := newWriteStream(delay, false)
+	start := time.Now()
+	writePackets(t, uotClientOver(t, direct), 0, count, size)
+	directRate := count / time.Since(start).Seconds()
+	if got := decodeUoTStream(t, direct.bytes(), size); !slices.Equal(got, sequence(0, count)) {
+		t.Fatalf("without the queue the stream carried %d packets out of order", len(got))
+	}
+
+	stream := newWriteStream(delay, false)
+	queued := newBufferedStreamConn(stream)
+	// nothing dropped here: the test counts how fast the queue empties
+	queued.queueSize = 64 << 20
+	queued.queueDelay = time.Minute
+	start = time.Now()
+	writePackets(t, uotClientOver(t, queued), 0, count, size)
+	queued.Close() // waits for the queue to empty
+	queuedRate := count / time.Since(start).Seconds()
+
+	got := decodeUoTStream(t, stream.bytes(), size)
+	if !slices.Equal(got, sequence(0, count)) {
+		t.Fatalf("through the queue the stream carried %d packets, not 0 to %d in order", len(got), count-1)
+	}
+	t.Logf("without the queue: %.0f packets/s, %d writes of the stream", directRate, direct.writes.Load())
+	t.Logf("with the queue:    %.0f packets/s, %d writes of the stream", queuedRate, stream.writes.Load())
+	if writes := stream.writes.Load(); writes > count/10 {
+		t.Errorf("with the queue %d writes of the stream for %d packets, want one per ten packets at most", writes, count)
+	}
+}
+
+// TestNekoUoTWriteQueueFull: while the stream holds a write, the queue takes packets up to its size and drops the
+// rest; the stream then carries the first write and what the queue kept, each packet whole, in order.
+func TestNekoUoTWriteQueueFull(t *testing.T) {
+	const size = 1000
+	stream := newWriteStream(0, true)
+	conn := newBufferedStreamConn(stream)
+	// a packet on the stream: the IPv4 address (1 + 4 + 2), the length (2), the data
+	conn.queueSize = 10 * (9 + size)
+	client := uotClientOver(t, conn)
+	writePackets(t, client, 0, 1, size)
+	stream.awaitWrite(t)
+	// in the queue: 1 to 10; 11 to 19 dropped, Write as for a sent packet
+	writePackets(t, client, 1, 20, size)
+	conn.writeAccess.Lock()
+	queued, dropped := conn.queued, conn.dropped
+	conn.writeAccess.Unlock()
+	if queued > conn.queueSize || dropped != 9 {
+		t.Fatalf("the queue holds %d bytes (%d at most), dropped %d packets, want 9", queued, conn.queueSize, dropped)
+	}
+	stream.release(t)
+	stream.awaitWrite(t)
+	stream.release(t)
+	// the queue has room again
+	writePackets(t, client, 20, 21, size)
+	stream.awaitWrite(t)
+	stream.release(t)
+	conn.Close()
+	if writes := stream.writes.Load(); writes != 3 {
+		t.Errorf("%d writes of the stream, want 3: the first packet, the queue, the last packet", writes)
+	}
+	want := append(sequence(0, 11), 20)
+	if got := decodeUoTStream(t, stream.bytes(), size); !slices.Equal(got, want) {
+		t.Fatalf("the stream carried %v, want %v", got, want)
+	}
+}
+
+// TestNekoUoTWriteQueueDelay: once the stream is open, a packet that waited longer than the queue's delay is dropped
+// when the write comes.
+func TestNekoUoTWriteQueueDelay(t *testing.T) {
+	const size = 100
+	stream := newWriteStream(0, true)
+	conn := newBufferedStreamConn(stream)
+	var clock atomic.Int64
+	base := time.Now()
+	conn.now = func() time.Time { return base.Add(time.Duration(clock.Load())) }
+	client := uotClientOver(t, conn)
+
+	writePackets(t, client, 0, 1, size)
+	stream.awaitWrite(t)
+	stream.release(t) // the stream is open
+	writePackets(t, client, 1, 2, size)
+	stream.awaitWrite(t)
+	writePackets(t, client, 2, 5, size)
+	clock.Add(int64(conn.queueDelay + time.Millisecond))
+	writePackets(t, client, 5, 7, size)
+	stream.release(t)
+	stream.awaitWrite(t)
+	stream.release(t)
+	conn.Close()
+	want := []int{0, 1, 5, 6}
+	if got := decodeUoTStream(t, stream.bytes(), size); !slices.Equal(got, want) {
+		t.Fatalf("the stream carried %v, want %v (2 to 4 waited too long)", got, want)
+	}
+	if conn.dropped != 3 {
+		t.Errorf("dropped %d, want 3", conn.dropped)
+	}
+}
+
+// TestNekoUoTWriteQueueColdStream: the first write waits for the stream to open (here 300 ms, a cold session on a
+// mobile network); what the app sends meanwhile is not dropped for its age, and reaches the node behind it.
+func TestNekoUoTWriteQueueColdStream(t *testing.T) {
+	const size = 1200
+	stream := newWriteStream(0, true)
+	conn := newBufferedStreamConn(stream)
+	client := uotClientOver(t, conn)
+	writePackets(t, client, 0, 1, size)
+	stream.awaitWrite(t)
+	for i := 1; i < 30; i++ {
+		writePackets(t, client, i, i+1, size)
+		time.Sleep(10 * time.Millisecond)
+	}
+	if waited := 30 * 10 * time.Millisecond; waited <= 2*conn.queueDelay {
+		t.Fatalf("the first write waits %s, not long past the queue's delay (%s)", waited, conn.queueDelay)
+	}
+	stream.release(t)
+	stream.awaitWrite(t)
+	stream.release(t)
+	conn.Close()
+	if got := decodeUoTStream(t, stream.bytes(), size); !slices.Equal(got, sequence(0, 30)) {
+		t.Fatalf("the stream carried %v, want 0 to 29", got)
+	}
+	if conn.dropped != 0 {
+		t.Errorf("dropped %d while the stream opened", conn.dropped)
+	}
+}
+
+// TestNekoUoTWriteQueueClose: Close while a write is in flight waits for the queue the queue's delay at most, then
+// closes the stream: the write ends, what is left is dropped, and later writes fail.
+func TestNekoUoTWriteQueueClose(t *testing.T) {
+	stream := newWriteStream(0, true)
+	conn := newBufferedStreamConn(stream)
+	conn.queueDelay = 50 * time.Millisecond
+	client := uotClientOver(t, conn)
+	writePackets(t, client, 0, 1, 100)
+	stream.awaitWrite(t)
+	writePackets(t, client, 1, 5, 100)
+	conn.writeAccess.Lock()
+	done := conn.writerDone
+	conn.writeAccess.Unlock()
+	start := time.Now()
+	conn.Close()
+	if elapsed := time.Since(start); elapsed < conn.queueDelay || elapsed > 5*time.Second {
+		t.Errorf("Close took %s, want the queue's delay (%s)", elapsed, conn.queueDelay)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the goroutine that writes did not end")
+	}
+	conn.writeAccess.Lock()
+	queued, left := conn.queued, len(conn.queue)
+	conn.writeAccess.Unlock()
+	if queued != 0 || left != 0 {
+		t.Errorf("after Close the queue holds %d packets, %d bytes", left, queued)
+	}
+	if err := client.WritePacket(uotPacket(5, 100), uotTestDestination); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("a write after Close: %v", err)
+	}
+	if len(stream.bytes()) != 0 {
+		t.Errorf("the closed stream carried %d bytes", len(stream.bytes()))
+	}
+}
+
+// TestNekoUoTWriteQueueCloseFlushes: Close lets what the queue holds reach a stream that takes it.
+func TestNekoUoTWriteQueueCloseFlushes(t *testing.T) {
+	stream := newWriteStream(time.Millisecond, false)
+	conn := newBufferedStreamConn(stream)
+	writePackets(t, uotClientOver(t, conn), 0, 50, 100)
+	conn.Close()
+	if got := decodeUoTStream(t, stream.bytes(), 100); !slices.Equal(got, sequence(0, 50)) {
+		t.Fatalf("the stream carried %v before Close", got)
+	}
+}
+
+// TestNekoUoTWriteQueueError: a write of the stream that failed is told by the next Write, and the queue empties.
+func TestNekoUoTWriteQueueError(t *testing.T) {
+	stream := newWriteStream(0, true)
+	conn := newBufferedStreamConn(stream)
+	defer conn.Close()
+	client := uotClientOver(t, conn)
+	writePackets(t, client, 0, 1, 100)
+	stream.awaitWrite(t)
+	writePackets(t, client, 1, 3, 100)
+	stream.access.Lock()
+	stream.err = io.ErrClosedPipe
+	stream.access.Unlock()
+	stream.release(t)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := client.WritePacket(uotPacket(9, 100), uotTestDestination)
+		if errors.Is(err, io.ErrClosedPipe) {
+			break
+		}
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("a write after the stream failed: %v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	conn.writeAccess.Lock()
+	defer conn.writeAccess.Unlock()
+	if conn.queued != 0 || len(conn.queue) != 0 || conn.writing {
+		t.Errorf("after the failure the queue holds %d packets, %d bytes; writing %v", len(conn.queue), conn.queued, conn.writing)
+	}
+}
+
+// TestNekoUoTBufferedConnWrapsBoth: the stream under the buffer replaces neither its reader nor its writer (a write
+// past the queue would cut into a packet another write is in the middle of).
+func TestNekoUoTBufferedConnWrapsBoth(t *testing.T) {
+	conn := newBufferedStreamConn(newWriteStream(0, false))
+	if conn.ReaderReplaceable() || conn.WriterReplaceable() {
+		t.Error("the buffered stream gives up its reader or writer")
+	}
+	if writer, _ := bufio.CreateVectorisedWriter(conn); writer != conn {
+		t.Errorf("uot.Conn writes through %T, not the queue", writer)
 	}
 }
 
