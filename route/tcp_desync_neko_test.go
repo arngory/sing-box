@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -41,6 +42,13 @@ func (l *recordingLogger) has(level string, text string) bool {
 		}
 	}
 	return false
+}
+
+// snapshot copies the lines under the lock: the connection goroutine may still be logging.
+func (l *recordingLogger) snapshot() []string {
+	l.access.Lock()
+	defer l.access.Unlock()
+	return slices.Clone(l.lines)
 }
 
 func (l *recordingLogger) Trace(args ...any)                        { l.log("trace", args...) }
@@ -157,7 +165,7 @@ func TestNekoTCPDesyncRouteOption(t *testing.T) {
 			}
 			require.Len(t, got, len(hello)+5)
 			require.Equal(t, hello[:3], got[:3])
-			require.True(t, logger.has("debug", "tcp_desync: "+fmt.Sprint(len(hello)+5)+" bytes: 1 split"), logger.lines)
+			require.True(t, logger.has("debug", "tcp_desync: "+fmt.Sprint(len(hello)+5)+" bytes: 1 split"), logger.snapshot())
 			require.False(t, logger.has("warn", "tcp_desync"))
 		})
 	}
