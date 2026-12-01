@@ -80,8 +80,6 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		if err != nil {
 			return nil, err
 		}
-		// "tls": {"enabled": false} gives a nil config; wrapping it crashed the
-		// first handshake (from sing-box-lx)
 		if outbound.tlsConfig != nil {
 			outbound.tlsDialer = tls.NewDialer(outboundDialer, outbound.tlsConfig)
 		}
