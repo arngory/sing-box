@@ -55,8 +55,11 @@ func TestDNSFallbackUnknownServer(t *testing.T) {
 		"log": {"disabled": true},
 		"dns": {"servers": [{"type": "fallback", "tag": "dns-remote", "servers": ["nowhere"]}]}
 	}`)))
+	// refused when the core is made (it checks its DNS servers' references since v1.14.6), or else at its start
 	instance, err := box.New(box.Options{Context: ctx, Options: options})
-	require.NoError(t, err)
-	defer instance.Close()
-	require.ErrorContains(t, instance.Start(), "nowhere")
+	if err == nil {
+		defer instance.Close()
+		err = instance.Start()
+	}
+	require.ErrorContains(t, err, "nowhere")
 }

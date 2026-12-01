@@ -29,7 +29,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/tlsfragment"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -38,7 +37,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
-	"github.com/sagernet/sing/common/ntp"
 	aTLS "github.com/sagernet/sing/common/tls"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -50,7 +48,6 @@ import (
 var _ ConfigCompat = (*RealityClientConfig)(nil)
 
 type RealityClientConfig struct {
-	ctx       context.Context
 	uClient   *UTLSClientConfig
 	publicKey []byte
 	shortID   [8]byte
@@ -76,7 +73,7 @@ func newRealityClient(ctx context.Context, logger logger.ContextLogger, serverAd
 		return nil, E.New("spoof is unsupported in reality")
 	}
 
-	uClient, err := newUTLSClient(ctx, logger, serverAddress, options, allowEmptyServerName)
+	uClient, err := newUTLSClient(ctx, logger, serverAddress, options, allowEmptyServerName, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +112,7 @@ func newRealityClient(ctx context.Context, logger logger.ContextLogger, serverAd
 		}
 	}
 
-	var config Config = &RealityClientConfig{ctx, uClient.(*UTLSClientConfig), publicKey, shortID, options.Reality.KeyShare, realityClassicalFallback(serverAddress, publicKey), logger, mldsaKey}
+	var config Config = &RealityClientConfig{uClient.(*UTLSClientConfig), publicKey, shortID, options.Reality.KeyShare, realityClassicalFallback(serverAddress, publicKey), logger, mldsaKey}
 	if options.KernelRx || options.KernelTx {
 		if !C.IsLinux {
 			return nil, E.New("kTLS is only supported on Linux")
@@ -163,11 +160,19 @@ func (e *RealityClientConfig) Client(conn net.Conn) (Conn, error) {
 }
 
 func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn) (aTLS.Conn, error) {
-	verifier := &realityVerifier{
-		serverName: e.uClient.ServerName(),
-		mldsa65:    e.mldsa65,
-	}
 	uConfig := e.uClient.config.Clone()
+	var nowTime time.Time
+	if uConfig.Time != nil {
+		nowTime = uConfig.Time()
+	} else {
+		nowTime = time.Now()
+	}
+	verifier := &realityVerifier{
+		serverName:  e.uClient.ServerName(),
+		rootCAs:     uConfig.RootCAs,
+		currentTime: nowTime,
+		mldsa65:     e.mldsa65,
+	}
 	uConfig.InsecureSkipVerify = true
 	uConfig.SessionTicketsDisabled = true
 	uConfig.VerifyPeerCertificate = verifier.VerifyPeerCertificate
@@ -222,33 +227,17 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 		}
 	}
 
-	if len(uConfig.NextProtos) > 0 {
-		for _, extension := range uConn.Extensions {
-			if alpnExtension, isALPN := extension.(*utls.ALPNExtension); isALPN {
-				alpnExtension.AlpnProtocols = uConfig.NextProtos
-				break
-			}
-		}
-	}
-
 	hello := uConn.HandshakeState.Hello
 	hello.SessionId = make([]byte, 32)
 	copy(hello.Raw[39:], hello.SessionId)
 
-	var nowTime time.Time
-	if uConfig.Time != nil {
-		nowTime = uConfig.Time()
-	} else {
-		nowTime = time.Now()
-	}
-	binary.BigEndian.PutUint64(hello.SessionId, uint64(nowTime.Unix()))
-
 	// From sing-box-lx (SPEC 053): Xray v26.7.11 (XTLS/Xray-core@af7eb68) defaults to
 	// minClientVer=26.3.27 and silently proxies older clients to the dest. Announce exactly that.
+	// neko: upstream sends 1.8.2 (mihomo's), which those servers refuse unless minClientVer is set.
 	hello.SessionId[0] = 26
 	hello.SessionId[1] = 3
 	hello.SessionId[2] = 27
-	binary.BigEndian.PutUint32(hello.SessionId[4:], uint32(time.Now().Unix()))
+	binary.BigEndian.PutUint32(hello.SessionId[4:], uint32(nowTime.Unix()))
 	copy(hello.SessionId[8:], e.shortID[:])
 	if debug.Enabled {
 		fmt.Printf("REALITY hello.sessionId[:16]: %v\n", hello.SessionId[:16])
@@ -308,7 +297,7 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 				e.logger.WarnContext(ctx, "reality verification failed with the X25519MLKEM768 key share, next handshakes use classical X25519 (set key_share to pin one)")
 			}
 		}
-		go realityClientFallback(e.ctx, uConn, e.uClient.ServerName(), e.uClient.id)
+		realityClientFallback(ctx, uConn, e.uClient.ServerName(), e.uClient.id)
 		return nil, E.New("reality verification failed")
 	}
 
@@ -322,10 +311,6 @@ func realityClientFallback(ctx context.Context, uConn net.Conn, serverName strin
 			DialTLSContext: func(ctx context.Context, network, addr string, config *tls.Config) (net.Conn, error) {
 				return uConn, nil
 			},
-			TLSClientConfig: &tls.Config{
-				Time:    ntp.TimeFuncFromContext(ctx),
-				RootCAs: adapter.RootPoolFromContext(ctx),
-			},
 		},
 	}
 	serverAddress := M.ParseSocksaddrHostPort(serverName, 0)
@@ -333,7 +318,7 @@ func realityClientFallback(ctx context.Context, uConn net.Conn, serverName strin
 	if serverAddress.IsIPv6() {
 		host = "[" + host + "]"
 	}
-	request, err := http.NewRequest("GET", "https://"+host, nil)
+	request, err := http.NewRequestWithContext(ctx, "GET", "https://"+host, nil)
 	if err != nil {
 		return
 	}
@@ -349,7 +334,6 @@ func realityClientFallback(ctx context.Context, uConn net.Conn, serverName strin
 
 func (e *RealityClientConfig) Clone() Config {
 	return &RealityClientConfig{
-		e.ctx,
 		e.uClient.Clone().(*UTLSClientConfig),
 		e.publicKey,
 		e.shortID,
@@ -362,10 +346,12 @@ func (e *RealityClientConfig) Clone() Config {
 
 type realityVerifier struct {
 	*utls.UConn
-	serverName string
-	authKey    []byte
-	mldsa65    *mldsa65.PublicKey
-	verified   bool
+	serverName  string
+	rootCAs     *x509.CertPool
+	currentTime time.Time
+	authKey     []byte
+	mldsa65     *mldsa65.PublicKey
+	verified    bool
 }
 
 func (c *realityVerifier) VerifyPeerCertificate(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
@@ -394,6 +380,8 @@ func (c *realityVerifier) VerifyPeerCertificate(rawCerts [][]byte, verifiedChain
 		}
 	}
 	opts := x509.VerifyOptions{
+		Roots:         c.rootCAs,
+		CurrentTime:   c.currentTime,
 		DNSName:       c.serverName,
 		Intermediates: x509.NewCertPool(),
 	}

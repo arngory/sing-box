@@ -43,12 +43,6 @@ type Instance struct {
 	holders sync.RWMutex
 }
 
-// Context is the core's context: its router, outbounds, DNS and the services it registered (niko: for a daemon's
-// added services, e.g. Niko's route tester). A request outside the daemon's lifecycle lock takes it through Hold.
-func (i *Instance) Context() context.Context {
-	return i.ctx
-}
-
 // Hold takes the core for a request that runs outside the daemon's lifecycle lock (niko: a daemon's added services):
 // false once the core is stopping. Until release is called, Close waits after it cancels the core's context, so the
 // request sees the cancellation and ends before the core is closed under it (rule sets emptied, DNS closed). release
@@ -226,6 +220,10 @@ func (i *Instance) registerPowerReport(ctx context.Context, reloading bool) {
 			recorder.RecordPauseEvent(event)
 		}
 	})
+}
+
+func (i *Instance) Context() context.Context {
+	return i.ctx
 }
 
 func (i *Instance) Box() *box.Box {

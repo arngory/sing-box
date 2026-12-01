@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 
@@ -41,14 +42,20 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.NaiveOutboundOptions](registry, C.TypeNaive, NewOutbound)
 }
 
-var _ adapter.OutboundWithMultiplex = (*Outbound)(nil)
+var (
+	_ adapter.OutboundWithMultiplex = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper  = (*Outbound)(nil)
+)
 
 type Outbound struct {
 	outbound.Adapter
-	ctx       context.Context
-	logger    logger.ContextLogger
-	client    *cronet.NaiveClient
-	uotClient *uot.Client
+	ctx          context.Context
+	logger       logger.ContextLogger
+	client       *cronet.NaiveClient
+	uotClient    *uot.Client
+	streamAccess sync.Mutex
+	streams      int
+	closeIdle    bool
 	// neko: icmp-v1, nil without the icmp option
 	icmp *nikoicmp.Port
 	// neko: a TCP dial waits for the proxy's answer (the await_dial option)
@@ -274,31 +281,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
-	var uotClient *uot.Client
 	uotOptions := common.PtrValueOrDefault(options.UDPOverTCP)
-	if uotOptions.Enabled {
-		uotClient = &uot.Client{
-			Dialer:  &naiveDialer{client},
-			Version: uotOptions.Version,
-		}
-	}
-	var datagram *datagramClient
-	if options.UDPDatagram {
-		if uotClient == nil {
-			return nil, E.New("udp_datagram needs udp_over_tcp: UDP goes that way until the probe and after a refusal")
-		}
-		var authorization string
-		if options.Username != "" {
-			authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(options.Username+":"+options.Password))
-		}
-		datagram = newDatagramClient(ctx, logger, clientOptions, serverName, authorization)
-		if options.UDPDatagramAllowed {
-			datagram.allowedAlways = true
-			datagram.allowed.Store(true)
-		}
-	}
+
 	var networks []string
-	if uotClient != nil {
+	if uotOptions.Enabled {
 		networks = []string{N.NetworkTCP, N.NetworkUDP}
 	} else {
 		networks = []string{N.NetworkTCP}
@@ -311,9 +297,27 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		ctx:       ctx,
 		logger:    logger,
 		client:    client,
-		uotClient: uotClient,
 		awaitDial: options.AwaitDial,
-		datagram:  datagram,
+	}
+	if uotOptions.Enabled {
+		naiveOutbound.uotClient = &uot.Client{
+			Dialer:  (*naiveDialer)(naiveOutbound),
+			Version: uotOptions.Version,
+		}
+	}
+	if options.UDPDatagram {
+		if naiveOutbound.uotClient == nil {
+			return nil, E.New("udp_datagram needs udp_over_tcp: UDP goes that way until the probe and after a refusal")
+		}
+		var authorization string
+		if options.Username != "" {
+			authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(options.Username+":"+options.Password))
+		}
+		naiveOutbound.datagram = newDatagramClient(ctx, logger, clientOptions, serverName, authorization)
+		if options.UDPDatagramAllowed {
+			naiveOutbound.datagram.allowedAlways = true
+			naiveOutbound.datagram.allowed.Store(true)
+		}
 	}
 	if options.ICMP {
 		naiveOutbound.icmp = nikoicmp.NewPort(ctx, logger, func(ctx context.Context) (net.Conn, error) {
@@ -368,7 +372,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
-		conn, err := h.client.DialEarly(ctx, destination)
+		conn, err := h.dialStream(ctx, destination)
 		if err != nil {
 			return nil, err
 		}
@@ -507,23 +511,88 @@ func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 	h.datagram.interfaceChanged()
 }
 
+func (h *Outbound) SetKeepIdleConnections(keep bool) {
+	h.streamAccess.Lock()
+	h.closeIdle = !keep
+	h.streamAccess.Unlock()
+	if !keep {
+		h.CloseIdleConnections()
+	}
+}
+
+func (h *Outbound) CloseIdleConnections() {
+	h.streamAccess.Lock()
+	defer h.streamAccess.Unlock()
+	if h.streams == 0 {
+		h.client.CloseAllConnections()
+	}
+}
+
+func (h *Outbound) dialStream(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	h.streamAccess.Lock()
+	h.streams++
+	h.streamAccess.Unlock()
+	keepSession := adapter.KeepSessionFromContext(ctx)
+	conn, err := h.client.DialEarly(ctx, destination)
+	if err != nil {
+		h.releaseStream(keepSession)
+		return nil, err
+	}
+	return &streamConn{NaiveConn: conn, onClose: func() { h.releaseStream(keepSession) }}, nil
+}
+
+func (h *Outbound) releaseStream(keepSession bool) {
+	h.streamAccess.Lock()
+	defer h.streamAccess.Unlock()
+	h.streams--
+	if h.closeIdle && !keepSession && h.streams == 0 {
+		h.client.CloseAllConnections()
+	}
+}
+
 func (h *Outbound) Client() *cronet.NaiveClient {
 	return h.client
 }
 
-type naiveDialer struct {
-	*cronet.NaiveClient
-}
+type naiveDialer Outbound
 
 // DialContext opens the stream UoT goes over (uot.Client's Dialer), read through a buffer and written through a queue:
 // a read of cronet's stream is a trip to Chromium's network thread, and uot.Conn reads a packet in several small ones;
 // a write is one too, and the next waits for it (neko, uot_neko.go).
 func (d *naiveDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	conn, err := d.NaiveClient.DialEarly(ctx, destination)
+	conn, err := (*Outbound)(d).dialStream(ctx, destination)
 	if err != nil {
 		return nil, err
 	}
 	return newBufferedStreamConn(conn), nil
+}
+
+func (d *naiveDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return nil, os.ErrInvalid
+}
+
+type streamConn struct {
+	cronet.NaiveConn
+	closeOnce sync.Once
+	onClose   func()
+}
+
+func (c *streamConn) Close() error {
+	err := c.NaiveConn.Close()
+	c.closeOnce.Do(c.onClose)
+	return err
+}
+
+func (c *streamConn) Upstream() any {
+	return c.NaiveConn
+}
+
+func (c *streamConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *streamConn) WriterReplaceable() bool {
+	return true
 }
 
 // libraryAnchors are the intermediates the library's own store has as trust anchors, each with its root's key: the

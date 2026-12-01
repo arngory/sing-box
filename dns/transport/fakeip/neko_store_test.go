@@ -35,7 +35,10 @@ func nekoStoreCrash(t *testing.T, path string) (*fakeip.Store, func(), func()) {
 	if err := cacheFile.Start(adapter.StartStateInitialize, scope); err != nil {
 		t.Fatal(err)
 	}
-	store := fakeip.NewStore(ctx, logger.NOP(), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("fc00::/18"))
+	store, err := fakeip.NewStore(ctx, logger.NOP(), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("fc00::/18"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := store.Start(); err != nil {
 		t.Fatal(err)
 	}

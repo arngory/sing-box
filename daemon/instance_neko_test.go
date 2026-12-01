@@ -16,15 +16,8 @@ import (
 	"github.com/sagernet/sing-box/protocol/direct"
 )
 
-// a core of a direct outbound alone: include's registries import this package (service/api)
-func directContext() context.Context {
-	outbounds := outbound.NewRegistry()
-	direct.RegisterOutbound(outbounds)
-	return box.Context(context.Background(), inbound.NewRegistry(), outbounds, endpoint.NewRegistry(),
-		dns.NewTransportRegistry(), service.NewRegistry(), certificate.NewRegistry())
-}
-
-// a core that may start: a direct outbound and the local DNS the router falls back to
+// a core of a direct outbound and the local DNS the router falls back to (include's registries import this package,
+// service/api)
 func startableContext() context.Context {
 	outbounds := outbound.NewRegistry()
 	direct.RegisterOutbound(outbounds)
@@ -37,7 +30,8 @@ func startableContext() context.Context {
 // niko: a request holding the core outside the daemon's lifecycle lock (Hold): Close cancels the core's context first,
 // waits for the holder to let go, then closes; once stopping, the core is not held again.
 func TestNekoInstanceHold(t *testing.T) {
-	s := NewStartedService(ServiceOptions{Context: directContext(), LogMaxLines: 10})
+	// the local DNS too: the core checks its DNS servers when it is made, the default one included
+	s := NewStartedService(ServiceOptions{Context: startableContext(), LogMaxLines: 10})
 	instance, err := s.newInstance(context.Background(), `{"log": {"level": "error"}, "outbounds": [{"type": "direct"}]}`, nil, false)
 	if err != nil {
 		t.Fatal(err)
