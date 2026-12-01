@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/dns/transport/local"
 	"github.com/sagernet/sing-box/protocol/direct"
+	"github.com/sagernet/sing-box/protocol/mixed"
 )
 
 // a core of a direct outbound alone: include's registries import this package (service/api)
@@ -24,13 +27,15 @@ func directContext() context.Context {
 		dns.NewTransportRegistry(), service.NewRegistry(), certificate.NewRegistry())
 }
 
-// a core that may start: a direct outbound and the local DNS the router falls back to
+// a core that may start: a direct outbound, a mixed inbound, and the local DNS the router falls back to
 func startableContext() context.Context {
+	inbounds := inbound.NewRegistry()
+	mixed.RegisterInbound(inbounds)
 	outbounds := outbound.NewRegistry()
 	direct.RegisterOutbound(outbounds)
 	transports := dns.NewTransportRegistry()
 	local.RegisterTransport(transports)
-	return box.Context(context.Background(), inbound.NewRegistry(), outbounds, endpoint.NewRegistry(), transports,
+	return box.Context(context.Background(), inbounds, outbounds, endpoint.NewRegistry(), transports,
 		service.NewRegistry(), certificate.NewRegistry())
 }
 
@@ -70,41 +75,55 @@ func TestNekoInstanceHold(t *testing.T) {
 	}
 }
 
-// niko: CoreState: the status and a generation that grows with each of its changes, through a start, a reload and
-// a stop.
+// niko: CoreState: the status, whether a core may hold its TUN (live), and a generation that grows with each change
+// of either, through a start, a reload, a stop and a failed start.
 func TestNekoCoreState(t *testing.T) {
 	s := NewStartedService(ServiceOptions{Context: startableContext(), LogMaxLines: 10})
-	state := func(wantStatus ServiceStatus_Type, wantGeneration uint64) {
+	state := func(wantStatus ServiceStatus_Type, wantLive bool, wantGeneration uint64) {
 		t.Helper()
-		if status, generation := s.CoreState(); status != wantStatus || generation != wantGeneration {
-			t.Fatalf("%v %d, want %v %d", status, generation, wantStatus, wantGeneration)
+		if status, live, generation := s.CoreState(); status != wantStatus || live != wantLive || generation != wantGeneration {
+			t.Fatalf("%v %v %d, want %v %v %d", status, live, generation, wantStatus, wantLive, wantGeneration)
 		}
 	}
-	state(ServiceStatus_IDLE, 0)
+	state(ServiceStatus_IDLE, false, 0)
 	config := `{"log": {"level": "error"}, "outbounds": [{"type": "direct"}]}`
 	if err := s.StartOrReloadService(context.Background(), config, nil); err != nil {
 		t.Fatal(err)
 	}
-	// STARTING, STARTED
-	state(ServiceStatus_STARTED, 2)
+	// STARTING, live, STARTED
+	state(ServiceStatus_STARTED, true, 3)
 	if err := s.StartOrReloadService(context.Background(), config, nil); err != nil {
 		t.Fatal(err)
 	}
-	// STOPPING, STARTING, STARTED
-	state(ServiceStatus_STARTED, 5)
+	// STOPPING, the old core closed (not live), STARTING, live, STARTED
+	state(ServiceStatus_STARTED, true, 8)
 	if err := s.CloseService(); err != nil {
 		t.Fatal(err)
 	}
-	// STOPPING, IDLE
-	state(ServiceStatus_IDLE, 7)
+	// STOPPING, closed, IDLE
+	state(ServiceStatus_IDLE, false, 11)
 	// a stop of no core changes nothing
 	if err := s.CloseService(); err != nil {
 		t.Fatal(err)
 	}
-	state(ServiceStatus_IDLE, 7)
-	// a config the core refuses: STARTING, FATAL
+	state(ServiceStatus_IDLE, false, 11)
+	// a config the core refuses: STARTING, FATAL, no core
 	if err := s.StartOrReloadService(context.Background(), `{"outbounds": [{"type": "nothing"}]}`, nil); err == nil {
 		t.Fatal("a config of no such outbound started")
 	}
-	state(ServiceStatus_FATAL, 9)
+	state(ServiceStatus_FATAL, false, 13)
+	// a core whose start fails (a listen on a port taken): live from its setting until its close, FATAL stays after
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	port := taken.Addr().(*net.TCPAddr).Port
+	failing := fmt.Sprintf(`{"log": {"level": "error"}, "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": %d}],
+		"outbounds": [{"type": "direct"}]}`, port)
+	if err := s.StartOrReloadService(context.Background(), failing, nil); err == nil {
+		t.Fatal("a listen on a taken port started")
+	}
+	// STARTING, live, FATAL, closed: not live, the generation past the close
+	state(ServiceStatus_FATAL, false, 17)
 }

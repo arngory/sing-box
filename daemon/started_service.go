@@ -76,8 +76,10 @@ type StartedService struct {
 	notificationSubscriber  *observable.Subscriber[*NotificationEvent]
 	notificationObserver    *observable.Observer[*NotificationEvent]
 
-	// niko: statusGeneration counts the changes of serviceStatus (CoreState); under serviceAccess
+	// niko: statusGeneration counts the changes of serviceStatus and of live (CoreState); live: an instance is set,
+	// or one let go is still closing. Under serviceAccess
 	statusGeneration uint64
+	live             bool
 }
 
 type ServiceOptions struct {
@@ -162,14 +164,23 @@ func (s *StartedService) updateStatusError(err error) {
 	s.statusGeneration++
 }
 
-// CoreState is the service's status now and its generation, which grows with each change of the status (niko: for a
-// daemon's added services). A core's TUN is up from within its start (STARTING) until its close after STOPPING, and
-// stays up after a start that failed (FATAL) until that core is closed: the core runs nowhere only while the status
-// is IDLE. Two reads of the same generation, IDLE both, saw no core start or stop between them.
-func (s *StartedService) CoreState() (ServiceStatus_Type, uint64) {
+// CoreState is the service's status now, whether a core may hold its TUN (live), and a generation that grows with
+// each change of either (niko: for a daemon's added services). live is set with the instance, before its start (its
+// TUN is up from within STARTING), and cleared once a core let go has closed: after STOPPING, after a start that
+// failed or was interrupted, after a reload's old core. The status alone does not tell: FATAL stays with no core
+// after a failed start. Two reads of the same generation, neither live, saw no core between them.
+func (s *StartedService) CoreState() (status ServiceStatus_Type, live bool, generation uint64) {
 	s.serviceAccess.RLock()
 	defer s.serviceAccess.RUnlock()
-	return s.serviceStatus.Status, s.statusGeneration
+	return s.serviceStatus.Status, s.live, s.statusGeneration
+}
+
+// setLive: niko, CoreState's live. Under serviceAccess.
+func (s *StartedService) setLive(live bool) {
+	if s.live != live {
+		s.live = live
+		s.statusGeneration++
+	}
 }
 
 func (s *StartedService) interruptStart() {
@@ -295,6 +306,7 @@ func (s *StartedService) StartOrReloadService(ctx context.Context, profileConten
 		_ = oldInstance.Close()
 		runtimeDebug.FreeOSMemory()
 		s.serviceAccess.Lock()
+		s.setLive(false)
 	}
 	s.startInterrupted = false
 	s.updateStatus(ServiceStatus_STARTING)
@@ -315,6 +327,7 @@ func (s *StartedService) StartOrReloadService(ctx context.Context, profileConten
 	}
 	s.serviceAccess.Lock()
 	s.instance = instance
+	s.setLive(true)
 	s.serviceAccess.Unlock()
 	err = instance.Start()
 	s.serviceAccess.Lock()
@@ -323,6 +336,9 @@ func (s *StartedService) StartOrReloadService(ctx context.Context, profileConten
 		s.instance = nil
 		s.serviceAccess.Unlock()
 		_ = instance.Close()
+		s.serviceAccess.Lock()
+		s.setLive(false)
+		s.serviceAccess.Unlock()
 		runtimeDebug.FreeOSMemory()
 		return nil
 	}
@@ -331,6 +347,9 @@ func (s *StartedService) StartOrReloadService(ctx context.Context, profileConten
 		s.updateStatusError(err)
 		s.serviceAccess.Unlock()
 		_ = instance.Close()
+		s.serviceAccess.Lock()
+		s.setLive(false)
+		s.serviceAccess.Unlock()
 		runtimeDebug.FreeOSMemory()
 		return err
 	}
@@ -370,6 +389,7 @@ func (s *StartedService) CloseService() error {
 	}
 	s.serviceAccess.Lock()
 	s.startedAt = time.Time{}
+	s.setLive(false)
 	s.updateStatus(ServiceStatus_IDLE)
 	s.serviceAccess.Unlock()
 	runtimeDebug.FreeOSMemory()
