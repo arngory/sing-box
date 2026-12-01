@@ -75,6 +75,9 @@ type StartedService struct {
 	clashModeObserver       *observable.Observer[struct{}]
 	notificationSubscriber  *observable.Subscriber[*NotificationEvent]
 	notificationObserver    *observable.Observer[*NotificationEvent]
+
+	// niko: statusGeneration counts the changes of serviceStatus (CoreState); under serviceAccess
+	statusGeneration uint64
 }
 
 type ServiceOptions struct {
@@ -149,12 +152,24 @@ func (s *StartedService) updateStatus(newStatus ServiceStatus_Type) {
 	statusObject := &ServiceStatus{Status: newStatus}
 	s.serviceStatusSubscriber.Emit(statusObject)
 	s.serviceStatus = statusObject
+	s.statusGeneration++
 }
 
 func (s *StartedService) updateStatusError(err error) {
 	statusObject := &ServiceStatus{Status: ServiceStatus_FATAL, ErrorMessage: err.Error()}
 	s.serviceStatusSubscriber.Emit(statusObject)
 	s.serviceStatus = statusObject
+	s.statusGeneration++
+}
+
+// CoreState is the service's status now and its generation, which grows with each change of the status (niko: for a
+// daemon's added services). A core's TUN is up from within its start (STARTING) until its close after STOPPING, and
+// stays up after a start that failed (FATAL) until that core is closed: the core runs nowhere only while the status
+// is IDLE. Two reads of the same generation, IDLE both, saw no core start or stop between them.
+func (s *StartedService) CoreState() (ServiceStatus_Type, uint64) {
+	s.serviceAccess.RLock()
+	defer s.serviceAccess.RUnlock()
+	return s.serviceStatus.Status, s.statusGeneration
 }
 
 func (s *StartedService) interruptStart() {
