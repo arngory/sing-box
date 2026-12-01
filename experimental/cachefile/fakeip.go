@@ -153,17 +153,16 @@ func putFakeIP(tx *bbolt.Tx, address netip.Addr, domain string) error {
 	return bucket.Put([]byte(domain), address.AsSlice())
 }
 
-// neko: an address given and the store's range pointer after it, written by one writer in the order given
+// neko: an address given, written by one writer in the order given
 type fakeIPWrite struct {
-	address  netip.Addr
-	domain   string
-	metadata *adapter.FakeIPMetadata
+	address netip.Addr
+	domain  string
 }
 
-// FakeIPStoreAsyncWithMetadata (neko) keeps the address visible to lookups at once and writes it in the background
-// with metadata in one transaction, in the order the addresses were given: whatever ends the core, the file never
-// holds an address past the range pointer it holds, so the next core does not give that address to another name.
-func (c *CacheFile) FakeIPStoreAsyncWithMetadata(address netip.Addr, domain string, metadata *adapter.FakeIPMetadata, logger logger.Logger) {
+// FakeIPStoreAsync (neko) keeps the address visible to lookups at once and writes it in the background, the
+// addresses given meanwhile in one transaction, in the order given. The range pointer is not written here: the
+// store reserves it ahead of the addresses it gives (FakeIPReserve), so an abrupt end of the core leaves none past it.
+func (c *CacheFile) FakeIPStoreAsync(address netip.Addr, domain string, logger logger.Logger) {
 	c.saveFakeIPAccess.Lock()
 	c.pendFakeIP(address, domain)
 	if c.saveFakeIPClosing {
@@ -171,7 +170,7 @@ func (c *CacheFile) FakeIPStoreAsyncWithMetadata(address netip.Addr, domain stri
 		c.saveFakeIPAccess.Unlock()
 		return
 	}
-	c.saveFakeIPQueue = append(c.saveFakeIPQueue, fakeIPWrite{address, domain, metadata})
+	c.saveFakeIPQueue = append(c.saveFakeIPQueue, fakeIPWrite{address, domain})
 	start := !c.saveFakeIPWriting
 	if start {
 		c.saveFakeIPWriting = true
@@ -197,23 +196,12 @@ func (c *CacheFile) writeFakeIP(logger logger.Logger) {
 		}
 		c.saveFakeIPAccess.Unlock()
 		err := c.update(func(tx *bbolt.Tx) error {
-			var metadata *adapter.FakeIPMetadata
 			for _, w := range queue {
 				if err := putFakeIP(tx, w.address, w.domain); err != nil {
 					return err
 				}
-				if w.metadata != nil {
-					metadata = w.metadata
-				}
 			}
-			if metadata == nil {
-				return nil
-			}
-			metadataBinary, err := metadata.MarshalBinary()
-			if err != nil {
-				return err
-			}
-			return tx.Bucket(bucketFakeIP).Put(keyMetadata, metadataBinary)
+			return nil
 		})
 		if err != nil {
 			logger.Warn("save FakeIP cache: ", err)
@@ -352,11 +340,6 @@ func clearFakeIP(path, compacted string) (err error) {
 		return err
 	}
 	return os.Rename(compacted, path)
-}
-
-func (c *CacheFile) FakeIPStoreAsync(address netip.Addr, domain string, logger logger.Logger) {
-	// neko: the ordered writer, as FakeIPStoreAsyncWithMetadata
-	c.FakeIPStoreAsyncWithMetadata(address, domain, nil, logger)
 }
 
 func (c *CacheFile) FakeIPLoad(address netip.Addr) (string, bool) {

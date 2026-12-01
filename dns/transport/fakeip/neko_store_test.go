@@ -91,8 +91,8 @@ func TestNekoFakeIPStoredAcrossRestart(t *testing.T) {
 	}
 }
 
-// The core ended without the store's own save (killed, OOM) right after new names: the range pointer went to the
-// file with each address, so the next core gives none of those addresses to another name.
+// The core ended without the store's own save (killed, OOM) right after new names: the range pointer was reserved
+// ahead of them, so the next core gives none of those addresses to another name.
 func TestNekoFakeIPAbruptEnd(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.db")
 	store, _, crash := nekoStoreCrash(t, path)

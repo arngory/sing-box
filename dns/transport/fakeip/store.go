@@ -199,11 +199,6 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
 	return pool.current, nil
 }
 
-// metadataStorage (neko) writes the range pointer with each address (the cache file)
-type metadataStorage interface {
-	FakeIPStoreAsyncWithMetadata(address netip.Addr, domain string, metadata *adapter.FakeIPMetadata, logger logger.Logger)
-}
-
 func (s *Store) Lookup(address netip.Addr) (string, bool) {
 	return s.storage.FakeIPLoad(address)
 }
