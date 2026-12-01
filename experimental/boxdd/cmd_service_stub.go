@@ -6,7 +6,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-const defaultServiceWorkingDirectory = ""
+const upstreamWorkingDirectory = ""
 
 func addPlatformServiceCommands() {
 }

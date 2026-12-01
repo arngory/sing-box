@@ -14,10 +14,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const (
-	defaultServiceWorkingDirectory = "/var/lib/sing-box-daemon"
-	serviceUnitName                = serviceName + ".service"
-)
+// upstreamWorkingDirectory is upstream's service working directory (Names.WorkingDirectory).
+const upstreamWorkingDirectory = "/var/lib/sing-box-daemon"
 
 var commandServiceRestart = &cobra.Command{
 	Use:   "restart",

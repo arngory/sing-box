@@ -18,12 +18,10 @@ import (
 )
 
 const (
-	policyKitService               = "org.freedesktop.PolicyKit1"
-	policyKitAuthorityPath         = dbus.ObjectPath("/org/freedesktop/PolicyKit1/Authority")
-	policyKitAuthorityInterface    = "org.freedesktop.PolicyKit1.Authority"
-	policyKitTakeOverAction        = "io.nekohasekai.sfl.take-over-service"
-	policyKitSetInsecureModeAction = "io.nekohasekai.sfl.set-insecure-mode"
-	policyKitAllowUserInteraction  = uint32(1)
+	policyKitService              = "org.freedesktop.PolicyKit1"
+	policyKitAuthorityPath        = dbus.ObjectPath("/org/freedesktop/PolicyKit1/Authority")
+	policyKitAuthorityInterface   = "org.freedesktop.PolicyKit1.Authority"
+	policyKitAllowUserInteraction = uint32(1)
 )
 
 type policyKitSubject struct {

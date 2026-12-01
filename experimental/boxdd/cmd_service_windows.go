@@ -17,11 +17,8 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-const (
-	serviceDisplayName             = "sing-box Service"
-	serviceDescriptionText         = "Privileged service for sing-box"
-	defaultServiceWorkingDirectory = `C:\ProgramData\sing-box-daemon`
-)
+// upstreamWorkingDirectory is upstream's service working directory (Names.WorkingDirectory).
+const upstreamWorkingDirectory = `C:\ProgramData\sing-box-daemon`
 
 var commandServiceFlagAllowUnsafeInstallation bool
 

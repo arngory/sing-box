@@ -33,3 +33,17 @@ func preparePlatformWorkingDirectory() error {
 	}
 	return nil
 }
+
+// prepareSocketDirectory makes the directory of a program's socket (Names.Socket) as its working directory is made,
+// but open to every user (0755): the socket in it is theirs to reach. The daemon as root replaces a socket there, so
+// it takes the directory only as one only root writes in.
+func prepareSocketDirectory(directory string) error {
+	err := os.MkdirAll(directory, 0o755)
+	if err != nil {
+		return err
+	}
+	if processEffectiveUserID() == 0 {
+		return validateProtectedLinuxDirectory(directory)
+	}
+	return nil
+}

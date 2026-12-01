@@ -21,10 +21,7 @@ const pipeSecurityDescriptor = `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)`
 // the gRPC handshake on the server's initial SETTINGS write and surfaces in the
 // app as a connect timeout. Nonzero quotas let the handshake complete into the
 // pipe buffer.
-const (
-	pipeBufferSize = 65536
-	daemonPipePath = `\\.\pipe\ProtectedPrefix\Administrators\sing-box`
-)
+const pipeBufferSize = 65536
 
 func listenEndpoint() (net.Listener, error) {
 	if socketPath != "" && !strings.EqualFold(socketPath, daemonPipePath) {

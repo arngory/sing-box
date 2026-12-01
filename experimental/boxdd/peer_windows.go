@@ -21,12 +21,6 @@ import (
 	"google.golang.org/grpc/credentials"
 )
 
-const (
-	daemonExecutableName      = "sing-box-daemon.exe"
-	applicationExecutableName = "sing-box.exe"
-	workerPipePrefix          = `\\.\pipe\sing-box-worker.`
-)
-
 type windowsTransportCredentials struct {
 	daemon                  *Daemon
 	daemonSigner            []byte

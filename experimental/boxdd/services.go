@@ -22,6 +22,8 @@ import (
 
 // Options are what a program adds to the daemon.
 type Options struct {
+	// Names are the daemon's on the system (names.go); the zero value is upstream's.
+	Names    Names
 	Services []Service
 }
 

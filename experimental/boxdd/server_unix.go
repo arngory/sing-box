@@ -6,10 +6,20 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 func listenEndpoint() (net.Listener, error) {
 	path := socketPath
+	// niko: a program's socket (Names.Socket), outside the working directory, which is root's alone (0700)
+	if path == "" && defaultSocketPath != "" {
+		path = defaultSocketPath
+		err := prepareSocketDirectory(filepath.Dir(path))
+		if err != nil {
+			return nil, E.Cause(err, "socket directory")
+		}
+	}
 	if path == "" {
 		path = filepath.Join(workingDirectory, serviceName+".sock")
 	}
