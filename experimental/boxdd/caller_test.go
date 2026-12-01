@@ -158,7 +158,7 @@ func TestNekoHostCallerSocket(t *testing.T) {
 }
 
 // The working directory of a daemon as root: one another user may write in (here, a test's directory, not root's)
-// refused; development mode's and a daemon of another user's go on.
+// refused, in development mode too; a daemon of another user's goes on.
 func TestNekoWorkingDirectoryProtected(t *testing.T) {
 	previousDirectory, previousListen, previousUser := workingDirectory, listenAddress, processEffectiveUserID
 	t.Cleanup(func() {
@@ -174,11 +174,14 @@ func TestNekoWorkingDirectoryProtected(t *testing.T) {
 		t.Fatal("a working directory not root's taken by a daemon as root")
 	}
 	listenAddress = "127.0.0.1:1"
+	if err := preparePlatformWorkingDirectory(); err == nil {
+		t.Fatal("a working directory not root's taken by a daemon as root in development mode")
+	}
+	processEffectiveUserID = os.Geteuid
 	if err := preparePlatformWorkingDirectory(); err != nil {
-		t.Fatalf("development mode: %v", err)
+		t.Fatalf("development mode, a daemon of this user's: %v", err)
 	}
 	listenAddress = ""
-	processEffectiveUserID = os.Geteuid
 	if err := preparePlatformWorkingDirectory(); err != nil {
 		t.Fatalf("a daemon of this user's: %v", err)
 	}

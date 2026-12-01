@@ -67,9 +67,9 @@ type Host interface {
 	Caller(ctx context.Context) (Caller, error)
 	// UserDirectory is a user's own directory in the daemon's working directory, where the daemon keeps that user's
 	// config and start options: <working directory>/users/<sha256 of the user's id>. A service keeps its data for the
-	// user in a directory of its own inside it. Only the daemon writes there: a daemon as root on Linux takes a
-	// working directory only of root's, no other user writing in it or in a directory above, no link on its path
-	// (preparePlatformWorkingDirectory); on Windows the service's is SYSTEM's and the administrators' (its DACL,
+	// user in a directory of its own inside it. Only the daemon writes there: a daemon as root on Linux, in development
+	// mode too, takes a working directory only of root's, no other user writing in it or in a directory above, no link
+	// on its path (preparePlatformWorkingDirectory); on Windows the service's is SYSTEM's and the administrators' (its DACL,
 	// inherited). So no user can put a link in the path the daemon then follows. Not made here: the service makes its
 	// directory 0700 itself.
 	UserDirectory(userID string) string
