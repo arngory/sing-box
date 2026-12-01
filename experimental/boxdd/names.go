@@ -98,8 +98,7 @@ func (n Names) withDefaults() (Names, error) {
 	}
 	// the pipe's protection is the daemon's: the name a program gives stays under the protected prefix
 	pipeName := n.Pipe[min(len(n.Pipe), len(protectedPipePrefix)):]
-	if !strings.HasPrefix(strings.ToLower(n.Pipe), strings.ToLower(protectedPipePrefix)) || pipeName == "" ||
-		strings.ContainsAny(pipeName, `/\`) {
+	if !strings.HasPrefix(strings.ToLower(n.Pipe), strings.ToLower(protectedPipePrefix)) || !isPlainPipeName(pipeName) {
 		return Names{}, E.New("the daemon's pipe must be ", protectedPipePrefix, "<name>: ", n.Pipe)
 	}
 	if !strings.HasPrefix(strings.ToLower(n.WorkerPipePrefix), `\\.\pipe\`) ||
@@ -110,6 +109,20 @@ func (n Names) withDefaults() (Names, error) {
 		return Names{}, E.New("the daemon's socket must be an absolute path: ", n.Socket)
 	}
 	return n, nil
+}
+
+// isPlainPipeName: letters, digits, '.', '_' and '-', not beginning or ending with a dot. Win32 makes `..` of a
+// \\.\ path the parent and drops a trailing dot or space, so such a name would leave the protected prefix.
+func isPlainPipeName(name string) bool {
+	if name == "" || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
+		return false
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // isAbsoluteSocketPath: a socket of Linux and macOS, whatever the system the daemon is built for checks it on.

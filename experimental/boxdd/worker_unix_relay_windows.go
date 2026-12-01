@@ -261,7 +261,13 @@ func checkHandleOwner(handle windows.Handle, path string) error {
 	if err != nil {
 		return E.Cause(err, "query the owner of ", path)
 	}
-	if owner == nil || !(owner.Equals(userID) || owner.Equals(ownerID)) {
+	// the Administrators group owns what an elevated window of this user's made (the folder outlives that run); an
+	// administrator could take the folder anyway, and its DACL is made the user's alone below
+	administrators, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return err
+	}
+	if owner == nil || !(owner.Equals(userID) || owner.Equals(ownerID) || owner.Equals(administrators)) {
 		return E.New(path, " is not the user's: its owner is ", owner)
 	}
 	return nil

@@ -253,3 +253,24 @@ func TestWorkerArguments(t *testing.T) {
 		}
 	}
 }
+
+// a folder an elevated window of this user's made is owned by the Administrators group: a run without elevation
+// takes it all the same, and makes its DACL the user's
+func TestUnixRelayDirectoryOfElevatedRun(t *testing.T) {
+	administrators, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := filepath.Join(t.TempDir(), "run")
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err = windows.SetNamedSecurityInfo(directory, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION,
+		administrators, nil, nil, nil)
+	if err != nil {
+		t.Skip("this test's process may not give a folder to the Administrators group: ", err)
+	}
+	if err := secureUserOnlyDirectory(directory); err != nil {
+		t.Fatal(err)
+	}
+}
