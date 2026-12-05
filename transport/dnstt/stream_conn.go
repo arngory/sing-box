@@ -30,6 +30,7 @@ const (
 // httpPacketConn sends each DNS message as a DoH POST and queues the answer.
 type httpPacketConn struct {
 	client    *http.Client
+	transport *dohTransport
 	url       string
 	logger    logger.ContextLogger
 	done      chan struct{}
@@ -41,9 +42,10 @@ type httpPacketConn struct {
 	*turbotunnel.QueuePacketConn
 }
 
-func newHTTPPacketConn(transport http.RoundTripper, url string, logger logger.ContextLogger) *httpPacketConn {
+func newHTTPPacketConn(transport *dohTransport, url string, logger logger.ContextLogger) *httpPacketConn {
 	c := &httpPacketConn{
 		client:          &http.Client{Transport: transport, Timeout: time.Minute},
+		transport:       transport,
 		url:             url,
 		logger:          logger,
 		done:            make(chan struct{}),
@@ -58,7 +60,7 @@ func newHTTPPacketConn(transport http.RoundTripper, url string, logger logger.Co
 func (c *httpPacketConn) Close() error {
 	c.closeOnce.Do(func() {
 		close(c.done)
-		c.client.CloseIdleConnections()
+		c.transport.Close()
 		c.QueuePacketConn.Close()
 	})
 	return nil
@@ -118,6 +120,12 @@ func (c *httpPacketConn) sendLoop() {
 			continue // dropped, KCP retransmits
 		}
 		if err := c.send(p); err != nil {
+			select {
+			case <-c.done:
+				// the query ended with its connection, closed
+				return
+			default:
+			}
 			c.logger.Debug("dnstt: DoH: ", err)
 		}
 	}

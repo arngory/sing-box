@@ -59,10 +59,6 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		if err != nil {
 			return nil, E.Cause(err, "resolver TLS")
 		}
-		if resolver.Kind == dnstt.ResolverDoH {
-			// net/http here speaks HTTP/1.1 over the dialed TLS conn
-			tlsConfig.SetNextProtos([]string{"http/1.1"})
-		}
 	}
 	var authKey []byte
 	var authSkew time.Duration
