@@ -56,8 +56,15 @@ func (r *Router) HijackDNSPacket(ctx context.Context, payload []byte, writer N.P
 	destination := metadata.Destination
 	metadata.Destination = M.Socksaddr{}
 	r.dns.ExchangeAsync(adapter.WithContext(ctx, &metadata), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, exchangeErr error) {
-		if exchangeErr == nil {
-			exchangeErr = r.writeDNSPacketResponse(&message, response, writer, destination)
+		if exchangeErr != nil {
+			// neko: SERVFAIL for a failed exchange, where it is to be answered (protocol/dns/handle_neko.go)
+			response = dnsOutbound.ServerFailure(ctx, &message, exchangeErr)
+		}
+		if response != nil {
+			writeErr := r.writeDNSPacketResponse(&message, response, writer, destination)
+			if exchangeErr == nil {
+				exchangeErr = writeErr
+			}
 		}
 		if exchangeErr != nil && !R.IsRejected(exchangeErr) && !E.IsClosedOrCanceled(exchangeErr) {
 			r.logger.ErrorContext(ctx, E.Cause(exchangeErr, "process DNS packet"))
