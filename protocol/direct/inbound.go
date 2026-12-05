@@ -212,6 +212,8 @@ func (i *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	metadata.InboundDetour = i.listener.ListenOptions().Detour
 	//nolint:staticcheck
 	metadata.Source = source
+	// the association's first packet is what the UDP listener accepted: the wire's address (refuse_self_remote_inbounds)
+	metadata.Peer = source
 	destination = i.listener.UDPAddr()
 	switch i.overrideOption {
 	case 1:

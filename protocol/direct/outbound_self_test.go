@@ -528,3 +528,84 @@ func TestOutboundRefuseSelfForwardedFor(t *testing.T) {
 		}
 	}
 }
+
+// A SOCKS5 UDP association is its TCP control connection's: the client that opened it is the one whose address on
+// the wire counts, not a datagram's. Through a mixed inbound open to a network, a loopback client's datagram to this
+// machine is let and the one of a client on a network's address is refused.
+func TestOutboundRefuseSelfSocksUDP(t *testing.T) {
+	servers := startSelfServers(t)
+	if !servers.network.IsValid() {
+		t.Skip("no address of a network on this machine: no client of its own that is not on loopback")
+	}
+	wide := selfFreePort(t)
+	_, _, err := selfCoreWith(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_remote_inbounds": ["wide"]}`,
+		`{"type": "mixed", "tag": "wide", "listen": "0.0.0.0", "listen_port": `+strconv.Itoa(wide)+`},`)
+	require.NoError(t, err)
+	associate := func(host string) bool {
+		control, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(wide)), time.Second)
+		require.NoError(t, err)
+		defer control.Close()
+		control.SetDeadline(time.Now().Add(3 * time.Second))
+		_, err = control.Write([]byte{5, 1, 0})
+		require.NoError(t, err)
+		reply := make([]byte, 2)
+		_, err = io.ReadFull(control, reply)
+		require.NoError(t, err)
+		_, err = control.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+		require.NoError(t, err)
+		answer := make([]byte, 10)
+		_, err = io.ReadFull(control, answer)
+		require.NoError(t, err)
+		require.Equal(t, byte(0), answer[1], "UDP ASSOCIATE")
+		relay := &net.UDPAddr{IP: net.ParseIP(host), Port: int(answer[8])<<8 | int(answer[9])}
+		client, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(host)})
+		require.NoError(t, err)
+		defer client.Close()
+		for len(servers.packets) > 0 {
+			<-servers.packets
+		}
+		datagram := append([]byte{0, 0, 0, 1, 127, 0, 0, 1, byte(servers.udp >> 8), byte(servers.udp)}, "ping"...)
+		for range 3 {
+			_, err = client.WriteToUDP(datagram, relay)
+			require.NoError(t, err)
+			if servers.arrived(300 * time.Millisecond) {
+				return true
+			}
+		}
+		return false
+	}
+	require.True(t, associate("127.0.0.1"), "a loopback client")
+	require.False(t, associate(servers.network.String()), "a client on a network's address")
+}
+
+// A UDP inbound's association is its first datagram's source, which the UDP listener accepted: a loopback client's
+// datagram to this machine is let, a client's of a network's address is refused.
+func TestOutboundRefuseSelfUDPInbound(t *testing.T) {
+	servers := startSelfServers(t)
+	if !servers.network.IsValid() {
+		t.Skip("no address of a network on this machine: no client of its own that is not on loopback")
+	}
+	port := selfFreePort(t)
+	_, _, err := selfCoreWith(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_remote_inbounds": ["udpin"]}`,
+		`{"type": "direct", "tag": "udpin", "network": "udp", "listen": "0.0.0.0", "listen_port": `+strconv.Itoa(port)+
+			`, "override_address": "127.0.0.1", "override_port": `+strconv.Itoa(int(servers.udp))+`},`)
+	require.NoError(t, err)
+	send := func(host string) bool {
+		client, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(host)})
+		require.NoError(t, err)
+		defer client.Close()
+		for len(servers.packets) > 0 {
+			<-servers.packets
+		}
+		for range 3 {
+			_, err = client.WriteToUDP([]byte("ping"), &net.UDPAddr{IP: net.ParseIP(host), Port: port})
+			require.NoError(t, err)
+			if servers.arrived(300 * time.Millisecond) {
+				return true
+			}
+		}
+		return false
+	}
+	require.True(t, send("127.0.0.1"), "a loopback client")
+	require.False(t, send(servers.network.String()), "a client on a network's address")
+}
