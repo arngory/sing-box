@@ -94,8 +94,6 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		}
 		conn = tlsConn
 	}
-	// the HTTP handshake takes the Source from X-Forwarded-For: the wire's address stays in Peer
-	metadata.Peer = metadata.Source
 	err := http.HandleConnectionEx(ctx, conn, http.NewReader(conn), h.authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)
 	if err != nil {
 		conn.Close()

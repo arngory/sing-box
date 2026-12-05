@@ -35,16 +35,15 @@ var _ adapter.TCPInjectableInbound = (*Inbound)(nil)
 
 type Inbound struct {
 	inbound.Adapter
-	ctx          context.Context
-	router       adapter.ConnectionRouterEx
-	logger       logger.ContextLogger
-	listener     *listener.Listener
-	users        []option.VLESSUser
-	service      *vless.Service[int]
-	tlsConfig    tls.ServerConfig
-	transport    adapter.V2RayServerTransport
-	headerSource bool
-	references   []string
+	ctx        context.Context
+	router     adapter.ConnectionRouterEx
+	logger     logger.ContextLogger
+	listener   *listener.Listener
+	users      []option.VLESSUser
+	service    *vless.Service[int]
+	tlsConfig  tls.ServerConfig
+	transport  adapter.V2RayServerTransport
+	references []string
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (adapter.Inbound, error) {
@@ -87,7 +86,6 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			inbound.references = []string{options.TLS.Reality.Handshake.Detour}
 		}
 	}
-	inbound.headerSource = options.Transport != nil && v2ray.SourceFromHeaders(options.Transport.Type)
 	if options.Transport != nil {
 		inbound.transport, err = v2ray.NewServerTransport(ctx, logger, common.PtrValueOrDefault(options.Transport), inbound.tlsConfig, (*inboundTransportHandler)(inbound))
 		if err != nil {
@@ -228,9 +226,4 @@ func (h *inboundTransportHandler) NewConnectionEx(ctx context.Context, conn net.
 
 func (h *Inbound) References() ([]string, []string) {
 	return h.references, nil
-}
-
-// SourceFromHeaders: a websocket, http, httpupgrade or grpc transport takes the client's address from X-Forwarded-For.
-func (h *Inbound) SourceFromHeaders() bool {
-	return h.headerSource
 }

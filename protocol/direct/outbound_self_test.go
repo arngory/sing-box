@@ -33,6 +33,7 @@ type selfServers struct {
 	network  netip.Addr
 	packets  chan netip.Addr
 	accepted atomic.Int32
+	ports    map[string]int
 }
 
 func startSelfServers(t *testing.T) *selfServers {
@@ -127,6 +128,11 @@ func selfCore(t *testing.T, servers *selfServers, outbound string) (context.Cont
 
 // selfCoreWith: more inbounds (a JSON list ending in a comma) beside the three.
 func selfCoreWith(t *testing.T, servers *selfServers, outbound, more string) (context.Context, adapter.Outbound, error) {
+	return selfCoreRoute(t, servers, outbound, more, "")
+}
+
+// selfCoreRoute: and the route's rules (a JSON list of them). The ports of the inbounds are in servers.ports.
+func selfCoreRoute(t *testing.T, servers *selfServers, outbound, more, rules string) (context.Context, adapter.Outbound, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	ctx = include.Context(ctx)
@@ -135,15 +141,18 @@ func selfCoreWith(t *testing.T, servers *selfServers, outbound, more string) (co
 		names += `, "network.test": "` + servers.network.String() + `"`
 	}
 	inbounds := more
+	servers.ports = make(map[string]int)
 	for _, tag := range []string{"forward", "shared", "free"} {
-		inbounds += `{"type": "mixed", "tag": "` + tag + `", "listen": "127.0.0.1", "listen_port": ` + strconv.Itoa(selfFreePort(t)) + `},`
+		servers.ports[tag] = selfFreePort(t)
+		inbounds += `{"type": "mixed", "tag": "` + tag + `", "listen": "127.0.0.1", "listen_port": ` + strconv.Itoa(servers.ports[tag]) + `},`
 	}
 	var options option.Options
 	require.NoError(t, options.UnmarshalJSONContext(ctx, []byte(`{
 		"log": {"disabled": true},
 		"dns": {"servers": [{"type": "hosts", "tag": "names", "predefined": {`+names+`}}]},
 		"inbounds": [`+inbounds[:len(inbounds)-1]+`],
-		"outbounds": [`+outbound+`]
+		"outbounds": [`+outbound+`],
+		"route": {"rules": [`+rules+`]}
 	}`)))
 	instance, err := box.New(box.Options{Context: ctx, Options: options})
 	if err != nil {
@@ -162,7 +171,8 @@ func selfCoreWith(t *testing.T, servers *selfServers, outbound, more string) (co
 const selfOutbound = `{"type": "direct", "tag": "direct", "refuse_self_inbounds": ["forward"], "refuse_self_remote_inbounds": "shared"}`
 
 func selfFrom(ctx context.Context, inbound, source string) context.Context {
-	return adapter.WithContext(ctx, &adapter.InboundContext{Inbound: inbound, Source: M.ParseSocksaddrHostPort(source, 40000)})
+	address := M.ParseSocksaddrHostPort(source, 40000)
+	return adapter.WithContext(ctx, &adapter.InboundContext{Inbound: inbound, Source: address, Peer: address})
 }
 
 // selfWays are the outbound's ways to a socket, as the route takes them: the stream ones answer with what the server
@@ -282,12 +292,13 @@ func TestOutboundRefuseSelf(t *testing.T) {
 		ownLAN = servers.network.String()
 	}
 	refused := map[string]context.Context{
-		"forward from loopback":      selfFrom(ctx, "forward", "127.0.0.1"),
-		"forward from elsewhere":     selfFrom(ctx, "forward", "192.0.2.7"),
-		"shared from elsewhere":      selfFrom(ctx, "shared", "192.0.2.7"),
-		"shared from its own LAN":    selfFrom(ctx, "shared", ownLAN),
-		"shared from nobody":         adapter.WithContext(ctx, &adapter.InboundContext{Inbound: "shared"}),
-		"forward handed by a detour": adapter.WithContext(ctx, &adapter.InboundContext{Inbound: "free", LastInbound: "forward"}),
+		"forward from loopback":        selfFrom(ctx, "forward", "127.0.0.1"),
+		"forward from elsewhere":       selfFrom(ctx, "forward", "192.0.2.7"),
+		"shared from elsewhere":        selfFrom(ctx, "shared", "192.0.2.7"),
+		"shared from its own LAN":      selfFrom(ctx, "shared", ownLAN),
+		"shared, loopback by a header": adapter.WithContext(ctx, &adapter.InboundContext{Inbound: "shared", Source: M.ParseSocksaddrHostPort("127.0.0.1", 40000), Peer: M.ParseSocksaddrHostPort("192.0.2.7", 40000)}),
+		"shared from nobody":           adapter.WithContext(ctx, &adapter.InboundContext{Inbound: "shared"}),
+		"forward handed by a detour":   adapter.WithContext(ctx, &adapter.InboundContext{Inbound: "free", LastInbound: "forward"}),
 	}
 	let := map[string]context.Context{
 		"free":                      selfFrom(ctx, "free", "192.0.2.7"),
@@ -439,77 +450,81 @@ func TestOutboundRefuseSelfNoAddress(t *testing.T) {
 	}
 }
 
-// A client's headers are its own: a websocket, http, httpupgrade or grpc transport, and the naive inbound, take the
-// source from X-Forwarded-For, so one of them under refuse_self_remote_inbounds is no start (under
-// refuse_self_inbounds it is: there the source says nothing). Without such a transport it is.
-func TestOutboundRefuseSelfHeaderSource(t *testing.T) {
-	servers := startSelfServers(t)
-	vmess := func(tag, transport string) string {
-		return `{"type": "vmess", "tag": "` + tag + `", "listen": "127.0.0.1", "listen_port": ` + strconv.Itoa(selfFreePort(t)) +
-			`, "users": [{"uuid": "5d4bd3e1-9a2b-4c64-a71e-0e1c1f4f1b2a"}]` + transport + `},`
-	}
-	for transport, headers := range map[string]string{
-		`, "transport": {"type": "ws"}`:          "ws",
-		`, "transport": {"type": "httpupgrade"}`: "httpupgrade",
-		`, "transport": {"type": "http"}`:        "http",
-		`, "transport": {"type": "grpc"}`:        "grpc",
-		``:                                       "",
-		`, "transport": {"type": "quic"}`:        "",
-	} {
-		more := vmess("sourced", transport)
-		_, _, err := selfCoreWith(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_remote_inbounds": ["sourced"]}`, more)
-		if headers == "" && transport == `, "transport": {"type": "quic"}` {
-			// quic wants TLS: not a start for another reason, and not for this one
-			if err != nil {
-				require.NotContains(t, err.Error(), "refuse_self_remote_inbounds")
-			}
-			continue
-		}
-		if headers != "" {
-			require.ErrorContains(t, err, "refuse_self_remote_inbounds: inbound/sourced takes its clients' source addresses from their headers", headers)
-		} else {
-			require.NoError(t, err)
-		}
-		_, _, err = selfCoreWith(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_inbounds": ["sourced"]}`, vmess("sourced", transport))
-		require.NoError(t, err, headers)
-	}
-}
-
-// What a client of an HTTP proxy that is open to a network writes in X-Forwarded-For is no address of its own: the
-// connection of a client that is not on loopback is refused whatever it says, and one that is on loopback is let.
+// What a client writes is no address of its own. Through an inbound whose transport takes the source from
+// X-Forwarded-For, or an HTTP proxy that does, a client that is not on loopback is refused whatever it says; one
+// that is on loopback is let, and a header does not make it a remote one.
 func TestOutboundRefuseSelfForwardedFor(t *testing.T) {
 	servers := startSelfServers(t)
 	if !servers.network.IsValid() {
 		t.Skip("no address of a network on this machine: no client of its own that is not on loopback")
 	}
-	port := selfFreePort(t)
-	more := `{"type": "mixed", "tag": "wide", "listen": "0.0.0.0", "listen_port": ` + strconv.Itoa(port) + `},`
-	_, _, err := selfCoreWith(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_remote_inbounds": ["wide"]}`, more)
-	require.NoError(t, err)
-	request := func(client netip.Addr, forwarded string) (string, bool) {
-		before := servers.accepted.Load()
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(client.String(), strconv.Itoa(port)), time.Second)
-		require.NoError(t, err)
-		defer conn.Close()
+	lan := servers.network.String()
+	proxy := func(forwarded string) string {
 		target := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(servers.tcp)))
 		header := ""
 		if forwarded != "" {
 			header = "X-Forwarded-For: " + forwarded + "\r\n"
 		}
-		_, err = conn.Write([]byte("GET http://" + target + "/ HTTP/1.1\r\nHost: " + target + "\r\n" + header + "Connection: close\r\n\r\n"))
+		return "GET http://" + target + "/ HTTP/1.1\r\nHost: " + target + "\r\n" + header + "Connection: close\r\n\r\n"
+	}
+	send := func(address string, port int, request string) bool {
+		before := servers.accepted.Load()
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(address, strconv.Itoa(port)), time.Second)
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = conn.Write([]byte(request))
 		require.NoError(t, err)
 		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		answer, _ := io.ReadAll(conn)
-		return string(answer), servers.accepted.Load() != before
+		_, _ = io.ReadAll(conn)
+		return servers.accepted.Load() != before
 	}
-	// a client on the network's address: its source is not loopback whatever its header says
+	// the HTTP proxy itself (mixed), open to the network
+	wide := selfFreePort(t)
+	_, _, err := selfCoreWith(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_remote_inbounds": ["wide"]}`,
+		`{"type": "mixed", "tag": "wide", "listen": "0.0.0.0", "listen_port": `+strconv.Itoa(wide)+`},`)
+	require.NoError(t, err)
 	for _, forwarded := range []string{"", "127.0.0.1", "::1", "192.0.2.7, 127.0.0.1", "127.0.0.1, 192.0.2.7"} {
-		answer, reached := request(servers.network, forwarded)
-		require.False(t, reached, "X-Forwarded-For: %q: %s", forwarded, answer)
+		require.False(t, send(lan, wide, proxy(forwarded)), "mixed, X-Forwarded-For: %q", forwarded)
 	}
-	// a client on loopback is the machine's own program: let, and its header does not make it a remote one either
-	_, reached := request(netip.MustParseAddr("127.0.0.1"), "")
-	require.True(t, reached)
-	_, reached = request(netip.MustParseAddr("127.0.0.1"), "192.0.2.7")
-	require.True(t, reached)
+	require.True(t, send("127.0.0.1", wide, proxy("")), "loopback client")
+	require.True(t, send("127.0.0.1", wide, proxy("192.0.2.7")), "loopback client with a header")
+
+	// a vmess websocket server (a transport that reads the header), reached by this instance's own vmess client,
+	// whose websocket request says what it likes: straight to the direct outbound, and by a detour into the proxy
+	const uuid = "5d4bd3e1-9a2b-4c64-a71e-0e1c1f4f1b2a"
+	for _, detour := range []bool{false, true} {
+		for _, control := range []bool{false, true} {
+			front, back, entry := selfFreePort(t), selfFreePort(t), selfFreePort(t)
+			listed, destination := `"front"`, M.ParseSocksaddrHostPort("127.0.0.1", servers.tcp)
+			more := `{"type": "vmess", "tag": "front", "listen": "0.0.0.0", "listen_port": ` + strconv.Itoa(front) +
+				`, "users": [{"uuid": "` + uuid + `"}], "transport": {"type": "ws"}`
+			rules := `{"inbound": ["entry"], "outbound": "client"}`
+			request := ""
+			if detour {
+				// the proxy is the detour of the websocket server: what the stream carries is its HTTP proxy request
+				more += `, "detour": "back"},{"type": "mixed", "tag": "back", "listen": "127.0.0.1", "listen_port": ` + strconv.Itoa(back) + `},`
+				listed = `"back"`
+				destination = M.ParseSocksaddrHostPort("127.0.0.1", 1)
+				request = proxy("")
+			} else {
+				more += `},`
+			}
+			more += `{"type": "direct", "tag": "entry", "listen": "127.0.0.1", "listen_port": ` + strconv.Itoa(entry) +
+				`, "override_address": "` + destination.AddrString() + `", "override_port": ` + strconv.Itoa(int(destination.Port)) + `},`
+			if control {
+				listed = `"free"`
+			}
+			_, _, err = selfCoreRoute(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_remote_inbounds": [`+listed+`]},
+			{"type": "vmess", "tag": "client", "server": "`+lan+`", "server_port": `+strconv.Itoa(front)+`, "uuid": "`+uuid+`",
+			"transport": {"type": "ws", "headers": {"X-Forwarded-For": "127.0.0.1"}}}`, more, rules)
+			require.NoError(t, err, "detour %v", detour)
+			if !detour {
+				request = proxy("")
+				// no HTTP proxy in front: the stream is what the destination gets, so ask it for nothing but a connection
+				request = "ping"
+			}
+			// the control: the same chain with the check on another inbound reaches the server, so the refusal is the check's
+			require.Equal(t, control, send("127.0.0.1", entry, request), "vmess over ws, X-Forwarded-For: 127.0.0.1, detour %v, control %v", detour, control)
+		}
+	}
 }

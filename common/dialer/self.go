@@ -91,19 +91,17 @@ func newSelfDialer(ctx context.Context, dialer ParallelNetworkDialer, options Re
 }
 
 // inbound is the inbound a connection is refused this machine for, or none. The inbound it came in by counts and so
-// does the one that handed it over by a detour. A client is local only by a loopback source address: a connection
-// with no source, or with this machine's address on a network, is a remote one.
+// does the one that handed it over by a detour. A client is local only by a loopback address on the wire (Peer): a
+// connection with no known one, or with this machine's address on a network, is a remote one.
 func (d *selfDialer) inbound(ctx context.Context) string {
 	metadata := adapter.ContextFrom(ctx)
 	if metadata == nil {
 		return ""
 	}
-	// the address on the wire where an inbound keeps it (an HTTP proxy's Source is its client's X-Forwarded-For)
-	client := metadata.Source
-	if metadata.Peer.IsValid() {
-		client = metadata.Peer
-	}
-	local := client.Addr.Unmap().IsLoopback()
+	// the address on the wire of the first hop, never the Source: an inbound takes that from headers its client
+	// writes (X-Forwarded-For). A connection of no known peer (an inbound the listener did not accept it for) is
+	// a remote one
+	local := metadata.Peer.IsValid() && metadata.Peer.Addr.Unmap().IsLoopback()
 	for _, tag := range [2]string{metadata.Inbound, metadata.LastInbound} {
 		if tag == "" {
 			continue

@@ -48,11 +48,10 @@ type _DirectOutboundOptions struct {
 	// machine is on, and a loopback interface's prefixes are this machine as well; the interface list gives the
 	// last two (an Android app is given none, so there only the rest are). A UDP association's verdict for a
 	// destination is kept until 64 others were asked. ICMP flows are not checked: they come from a TUN alone
-	// A client is told by the address its connection came from on the wire (Peer, which the http and mixed inbounds
-	// keep beside the Source they take from X-Forwarded-For). An inbound whose transport takes the source from
-	// the client's headers and keeps no wire address (vmess, vless, trojan over ws, http, httpupgrade or grpc; the
-	// naive inbound) fails the start under refuse_self_remote_inbounds, which names it: list it in
-	// refuse_self_inbounds, where the source is not asked
+	// The remote variant tells a client by the address its connection came from on the wire, as the TCP
+	// listener accepted it for the first hop (InboundContext.Peer, kept through detours), never by the Source an
+	// inbound takes from the client's headers (X-Forwarded-For). A connection of no such address (an inbound the
+	// TCP listener did not accept it for: QUIC, a datagram, a TUN, naive) is a remote one
 	// An inbound or endpoint that is not in the configuration fails the start. Not with netns
 	RefuseSelfInbounds       badoption.Listable[string] `json:"refuse_self_inbounds,omitempty"`
 	RefuseSelfRemoteInbounds badoption.Listable[string] `json:"refuse_self_remote_inbounds,omitempty"`

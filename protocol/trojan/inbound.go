@@ -40,7 +40,6 @@ type Inbound struct {
 	fallbackAddr             M.Socksaddr
 	fallbackAddrTLSNextProto map[string]M.Socksaddr
 	transport                adapter.V2RayServerTransport
-	headerSource             bool
 	references               []string
 }
 
@@ -100,7 +99,6 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	inbound.headerSource = options.Transport != nil && v2ray.SourceFromHeaders(options.Transport.Type)
 	if options.Transport != nil {
 		inbound.transport, err = v2ray.NewServerTransport(ctx, logger, common.PtrValueOrDefault(options.Transport), inbound.tlsConfig, (*inboundTransportHandler)(inbound))
 		if err != nil {
@@ -269,9 +267,4 @@ func (h *inboundTransportHandler) NewConnectionEx(ctx context.Context, conn net.
 
 func (h *Inbound) References() ([]string, []string) {
 	return h.references, nil
-}
-
-// SourceFromHeaders: a websocket, http, httpupgrade or grpc transport takes the client's address from X-Forwarded-For.
-func (h *Inbound) SourceFromHeaders() bool {
-	return h.headerSource
 }

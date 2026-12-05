@@ -57,13 +57,3 @@ func NewClientTransport(ctx context.Context, dialer N.Dialer, serverAddr M.Socks
 	return constructor(ctx, dialer, serverAddr, options, tlsConfig)
 	// lx:end xhttp
 }
-
-// SourceFromHeaders (Niko): of these transports' servers the source of a connection is what its client's
-// X-Forwarded-For says, where there is one (sing's http.SourceAddress, and grpc's own reading of the header).
-func SourceFromHeaders(transportType string) bool {
-	switch transportType {
-	case C.V2RayTransportTypeHTTP, C.V2RayTransportTypeWebsocket, C.V2RayTransportTypeGRPC, C.V2RayTransportTypeHTTPUpgrade:
-		return true
-	}
-	return false
-}

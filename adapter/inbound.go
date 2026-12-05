@@ -38,13 +38,6 @@ type InboundRegistry interface {
 	Create(ctx context.Context, router Router, logger log.ContextLogger, tag string, inboundType string, options any) (Inbound, error)
 }
 
-// SourceFromHeaders (Niko) is an inbound whose Source can be taken from what its client sent (X-Forwarded-For of a
-// websocket, http, httpupgrade or grpc transport, of the naive inbound's requests): not the wire's, so no proof of
-// where the client is. It is true of such an inbound, and refuse_self_remote_inbounds is not built with it.
-type SourceFromHeaders interface {
-	SourceFromHeaders() bool
-}
-
 type InboundManager interface {
 	Lifecycle
 	Inbounds() []Inbound
@@ -58,8 +51,11 @@ type InboundContext struct {
 	IPVersion   uint8
 	Network     string
 	Source      M.Socksaddr
-	// Peer (Niko): the address the connection came from on the wire, where an inbound lets its client say another
-	// as Source (an HTTP proxy reads X-Forwarded-For); not set where Source is the wire's. See SourceFromHeaders.
+	// Peer (Niko): the address the first connection came from on the wire, set once where the TCP listener
+	// accepts it and carried through every detour, never by an inbound: an inbound may take its Source from the
+	// client's headers (X-Forwarded-For of an HTTP proxy, a websocket), which the client writes. Not set for what
+	// the listener did not accept (a datagram, QUIC, a TUN, an inbound's own socket): unknown, so no proof of
+	// a client on loopback.
 	Peer        M.Socksaddr
 	Destination M.Socksaddr
 	User        string

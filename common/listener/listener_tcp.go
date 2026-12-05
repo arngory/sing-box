@@ -120,6 +120,8 @@ func (l *Listener) loopTCPIn() {
 		//nolint:staticcheck
 		metadata.InboundDetour = l.listenOptions.Detour
 		metadata.Source = M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap()
+		// the wire's address of the first hop: an inbound may take its Source from headers (refuse_self_remote_inbounds)
+		metadata.Peer = metadata.Source
 		metadata.OriginDestination = M.SocksaddrFromNet(conn.LocalAddr()).Unwrap()
 		ctx := log.ContextWithNewID(l.ctx)
 		l.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
