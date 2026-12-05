@@ -499,3 +499,65 @@ func TestSelfLoopbackPointToPoint(t *testing.T) {
 	}
 	require.Empty(t, d.refuse(netip.MustParseAddr("10.77.0.2")))
 }
+
+// The IPv6 subnet-router anycast address of a prefix this machine is on (a router joins it, and its wildcard
+// listeners get a datagram to it), fe80:: of any link; not the address beside them, nor a /127's or /128's.
+func TestSelfAnycast(t *testing.T) {
+	t.Parallel()
+	d, _ := selfTest([]string{"in"}, nil)
+	d.interfaces = func() []control.Interface {
+		return []control.Interface{{Name: "br0", Addresses: []netip.Prefix{
+			netip.MustParsePrefix("2001:db8:1::10/64"), netip.MustParsePrefix("fd00:5::7/48"), netip.MustParsePrefix("fe80::10/64"),
+			netip.MustParsePrefix("2001:db8:9::2/127"), netip.MustParsePrefix("2001:db8:a::3/128"),
+		}}}
+	}
+	for _, address := range []string{
+		"2001:db8:1::", "2001:db8:1::%br0", "2001:db8:1::%eth1", "fd00:5::", "fe80::", "fe80::%br0", "fe80::%eth7",
+	} {
+		require.Equal(t, selfAnycast, d.refuse(netip.MustParseAddr(address)), address)
+	}
+	for _, address := range []string{"2001:db8:1::1", "2001:db8:2::", "fd00:6::", "2001:db8:9::", "2001:db8:a::", "fe80::1%eth0"} {
+		require.NotEqual(t, selfAnycast, d.refuse(netip.MustParseAddr(address)), address)
+	}
+	// fe80:: is no list's: refused as well where the list is empty
+	d.interfaces = func() []control.Interface { return nil }
+	require.Equal(t, selfAnycast, d.refuse(netip.MustParseAddr("fe80::%eth0")))
+}
+
+// macOS: lo0 has fe80::1/64, and the zones are stripped before: only that address and the zone of lo0 are this
+// machine's, not every link-local address of another interface.
+func TestSelfLoopbackLinkLocal(t *testing.T) {
+	t.Parallel()
+	d, _ := selfTest([]string{"in"}, nil)
+	d.interfaces = func() []control.Interface {
+		return []control.Interface{{Name: "lo0", Flags: net.FlagLoopback, Addresses: []netip.Prefix{
+			netip.MustParsePrefix("127.0.0.1/8"), netip.MustParsePrefix("fe80::1/64"),
+		}}}
+	}
+	for _, address := range []string{"fe80::1", "fe80::1%en0", "fe80::2%lo0"} {
+		require.Equal(t, selfMachine, d.refuse(netip.MustParseAddr(address)), address)
+	}
+	for _, address := range []string{"fe80::2%en0", "fe80::abcd%en1"} {
+		require.Empty(t, d.refuse(netip.MustParseAddr(address)), address)
+	}
+	// without a zone no link is known: refused as another's or this one's
+	require.Equal(t, selfLinkLocal, d.refuse(netip.MustParseAddr("fe80::2")))
+}
+
+// A datagram with no valid address is dropped, not let through: a net.UDPAddr of a nil IP is the unspecified
+// address to a socket, and a name is no address.
+func TestSelfPacketNoAddress(t *testing.T) {
+	t.Parallel()
+	d, under := selfTest([]string{"in"}, nil)
+	conn, err := d.ListenPacket(selfContext("in", "192.0.2.7"), M.ParseSocksaddrHostPort("192.0.2.1", 53))
+	require.NoError(t, err)
+	socket := under.packets[len(under.packets)-1]
+	for _, destination := range []net.Addr{&net.UDPAddr{Port: 53}, &net.UDPAddr{IP: net.IP{}, Port: 53}} {
+		n, err := conn.WriteTo([]byte("ping"), destination)
+		require.NoError(t, err)
+		require.Equal(t, 4, n)
+	}
+	require.NoError(t, bufio.NewPacketConn(conn).WritePacket(buf.As([]byte("ping")), M.ParseSocksaddrHostPort("other.test", 53)))
+	require.NoError(t, bufio.NewPacketConn(conn).WritePacket(buf.As([]byte("ping")), M.Socksaddr{}))
+	require.Empty(t, socket.taken())
+}

@@ -42,6 +42,7 @@ const (
 	selfMachine   = "this machine itself"
 	selfMulticast = "a multicast group, whose datagram this machine's own listeners get back (IP_MULTICAST_LOOP)"
 	selfBroadcast = "a broadcast address, whose datagram this machine's own listeners get too"
+	selfAnycast   = "an IPv6 subnet-router anycast address, which this machine joins for each prefix it is on"
 	selfLinkLocal = "a link-local address of no named interface, this machine's as well as another's"
 	// the discard port: the kernel is asked for a route, nothing is sent
 	selfProbePort = 9
@@ -120,7 +121,14 @@ func (d *selfDialer) inbound(ctx context.Context) string {
 // probe names the interface's address as the source, not the destination. They are asked of the interface list,
 // which Android does not give; a netlink route-type question (RTN_LOCAL, RTN_BROADCAST, RTN_MULTICAST) would
 // answer it on Linux but is denied to an Android app, and is no answer on the other platforms, so one portable
-// check was kept.
+// check was kept. The IPv6 subnet-router anycast address (RFC 4291 2.6.1: the prefix itself, and fe80:: on every
+// link) is refused with them: a router (forwarding on: OpenWrt, tethering, Docker) joins it for each on-link
+// prefix and its wildcard listeners get a datagram to it, while the kernel probe answers with the interface's
+// address. fe80:: is refused without the list, the prefixes of the other interfaces only with it, so where the
+// list is empty (Android) the prefix's anycast address stays open, as the subnet broadcast does.
+// What is not asked, whoever the client is: ICMP flows (icmpPort, PreMatchFlow) never reach this dialer, only a TUN
+// makes them; and an association's verdict for a destination is kept until 64 others have been asked (selfAsked),
+// so an address this machine gets in that time is the previous one's answer.
 // A link-local address without its interface is refused with them: the dialer picks the interface under us, and
 // the address is this machine's on one link and somebody else's on another.
 func (d *selfDialer) refuse(address netip.Addr) string {
@@ -136,6 +144,9 @@ func (d *selfDialer) refuse(address netip.Addr) string {
 	if bare.IsMulticast() {
 		return selfMulticast
 	}
+	if bare == netip.MustParseAddr("fe80::") {
+		return selfAnycast
+	}
 	if bare.Is4() && bare == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
 		return selfBroadcast
 	}
@@ -147,9 +158,13 @@ func (d *selfDialer) refuse(address netip.Addr) string {
 				return selfMachine
 			}
 			prefix = netip.PrefixFrom(own, prefix.Bits()).Masked()
-			// a loopback interface's prefix is this machine's whole, of any length (a /31 or /32 alias too)
-			if loopback && prefix.Contains(bare) {
+			// a loopback interface's prefix is this machine's whole, of any length (a /31 or /32 alias too); a
+			// link-scoped one (macOS: lo0 has fe80::1/64) only on that interface's own link, as zones are stripped
+			if loopback && prefix.Contains(bare) && (!own.Is6() || !own.IsLinkLocalUnicast() || address.Zone() == networkInterface.Name) {
 				return selfMachine
+			}
+			if own.Is6() && !own.Is4In6() && prefix.Bits() <= 126 && bare == prefix.Addr() {
+				return selfAnycast
 			}
 			// a /31 or /32 has no network or broadcast address: both of a /31 are hosts
 			if bare.Is4() && own.Is4() && prefix.Bits() <= 30 && prefix.Contains(bare) &&
@@ -295,8 +310,15 @@ func (d *selfDialer) packetConn(ctx context.Context, inbound string, conn net.Pa
 // drop: the answer for an address is asked once for an association (a question to the kernel costs more than the
 // datagram), for its last destinations.
 func (c *selfPacketConn) drop(destination M.Socksaddr) bool {
-	if !destination.IsIP() {
-		return false
+	// what is no valid address is this machine's to a socket (a nil IP of a net.UDPAddr is the unspecified address)
+	// and is dropped: a check that cannot read the destination does not let it pass
+	if !destination.Addr.IsValid() {
+		if c.told.CompareAndSwap(false, true) {
+			c.dialer.logger.ErrorContext(c.ctx, "inbound/", c.inbound, " is not let to a datagram of no valid address (", destination, "): packets dropped")
+		} else {
+			c.dialer.logger.DebugContext(c.ctx, "dropped packet to no valid address")
+		}
+		return true
 	}
 	address := destination.Addr.Unmap()
 	c.access.Lock()
