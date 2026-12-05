@@ -595,7 +595,8 @@ func TestNekoKnockHalfClose(t *testing.T) {
 // TestNekoKnockHalfCloseLinger: a stream the app half-closed lasts only HalfCloseLinger with nothing from the node
 // (here a short one). A destination that takes the FIN and stays silent has the stream reset: the app's connection
 // ends and the node has no tunnel left, the user's slot free. One that answers a byte every half a linger is read to
-// its end; and a connection the app never half-closed stays through a silence of several lingers.
+// its end, and so is a long answer the app leaves unread for several lingers; and a connection the app never
+// half-closed stays through a silence of several lingers.
 func TestNekoKnockHalfCloseLinger(t *testing.T) {
 	const linger = 600 * time.Millisecond
 	t.Cleanup(naive.SetHalfCloseLinger(linger))
@@ -666,6 +667,26 @@ func TestNekoKnockHalfCloseLinger(t *testing.T) {
 		}
 		if lasted := time.Since(started); lasted < 2*linger {
 			t.Fatalf("the answer took %v: not past the linger's %v", lasted, linger)
+		}
+	})
+
+	t.Run("an app slow to read a long answer", func(t *testing.T) {
+		// an answer longer than what the TUN's stack and the app hold: the copy waits on the app, not on the node,
+		// and the app comes for the rest three lingers later (frozen in the background, a player with its buffer
+		// full). The node was never silent while the copy read, so the answer is read whole
+		const size = 16 << 20
+		target := knockStartTarget(t, func(conn net.Conn) {
+			_, _ = io.ReadAll(conn)
+			_, _ = conn.Write(make([]byte, size))
+		})
+		conn := open(t, target)
+		if err := conn.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(3 * linger)
+		_ = conn.SetReadDeadline(time.Now().Add(knockReachTimeout))
+		if n, err := io.Copy(io.Discard, conn); err != nil || n != size {
+			t.Fatalf("the answer read after %v: %d of its %d bytes, %v", 3*linger, n, size, err)
 		}
 	})
 

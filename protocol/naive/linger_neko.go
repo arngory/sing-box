@@ -5,9 +5,11 @@ package naive
 import "time"
 
 // HalfCloseLinger is how long a stream whose app ended its side (the app's FIN, carried as the stream's half-close:
-// cronet-go's CloseWrite) may stay with nothing coming from the node: after that the stream is reset. Any byte from
-// the node starts the time again, so an answer that keeps coming, however slowly, is never cut; a stream that was
-// never half-closed is not touched.
+// cronet-go's CloseWrite) may stay with nothing coming from the node: after that the stream is reset. The time runs
+// only while the copy waits on the stream for the node's bytes (cronet-go's Read): an app slow to take the answer
+// (frozen in the background, a player with its buffer full) holds the copy back, and that is not the node's silence;
+// what the node sent meanwhile waits in the library's buffers. Any byte from the node starts the time again, so an
+// answer that keeps coming, however slowly, is never cut; a stream that was never half-closed is not touched.
 //
 // Without it a destination that takes the FIN and neither answers nor closes would keep the stream for as long as it
 // liked. A stream kept is one of the user's connections at the node (its limit), one of the HTTP/2 session's
