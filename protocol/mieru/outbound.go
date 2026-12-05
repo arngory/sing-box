@@ -40,7 +40,10 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.MieruOutboundOptions](registry, C.TypeMieru, NewOutbound)
 }
 
-var _ adapter.Outbound = (*Outbound)(nil)
+var (
+	_ adapter.Outbound  = (*Outbound)(nil)
+	_ adapter.Lifecycle = (*Outbound)(nil)
+)
 
 type Outbound struct {
 	outbound.Adapter
@@ -283,6 +286,15 @@ func (h *Outbound) listenPacket(ctx context.Context, destination M.Socksaddr) (n
 		return nil, err
 	}
 	return &packetConn{Conn: conn}, nil
+}
+
+// Start puts Close in the core's scope: the outbound manager closes only what an outbound's Start registered there, so
+// without it the client and its multiplexer outlived the core.
+func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage == adapter.StartStateInitialize {
+		scope.Add(h.Close)
+	}
+	return nil
 }
 
 func (h *Outbound) Close() error {
