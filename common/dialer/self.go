@@ -1,6 +1,7 @@
 package dialer
 
 import (
+	"container/list"
 	"context"
 	"net"
 	"net/netip"
@@ -61,6 +62,9 @@ type selfDialer struct {
 	remote     map[string]bool
 	interfaces func() []control.Interface
 	reaches    func(address netip.Addr) bool
+	broadcasts func(address netip.Addr) bool
+	// generation counts the changes of the interfaces: a verdict of an earlier one is not kept
+	generation atomic.Uint64
 }
 
 var _ ParallelNetworkDialer = (*selfDialer)(nil)
@@ -73,6 +77,7 @@ func newSelfDialer(ctx context.Context, dialer ParallelNetworkDialer, options Re
 		remote:     make(map[string]bool),
 		interfaces: func() []control.Interface { return nil },
 		reaches:    reachesItself,
+		broadcasts: reachesBroadcast,
 	}
 	if d.logger == nil {
 		d.logger = log.NewNOPFactory().Logger()
@@ -86,14 +91,45 @@ func newSelfDialer(ctx context.Context, dialer ParallelNetworkDialer, options Re
 	if networkManager := service.FromContext[adapter.NetworkManager](ctx); networkManager != nil {
 		// read at each question, never kept: the list is the network manager's, as fresh as its monitor makes it
 		d.interfaces = func() []control.Interface { return networkManager.InterfaceFinder().Interfaces() }
+		if finder := networkManager.InterfaceFinder(); finder != nil {
+			finder.RegisterInterfaceUpdateCallback(func([]control.Interface) { d.generation.Add(1) })
+		}
 	}
 	return d
+}
+
+type configDestinationKey struct{}
+
+// ConfigDestination marks the dials of a DNS transport: where they go is the configuration's, not the client's whose
+// query opened the connection (which one that is depends on who asked first), so the self check leaves them.
+func ConfigDestination(dialer N.Dialer) N.Dialer {
+	return &configDialer{dialer}
+}
+
+type configDialer struct {
+	dialer N.Dialer
+}
+
+func (d *configDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	return d.dialer.DialContext(context.WithValue(ctx, configDestinationKey{}, true), network, destination)
+}
+
+func (d *configDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return d.dialer.ListenPacket(context.WithValue(ctx, configDestinationKey{}, true), destination)
+}
+
+func (d *configDialer) Upstream() any {
+	return d.dialer
 }
 
 // inbound is the inbound a connection is refused this machine for, or none. The inbound it came in by counts and so
 // does the one that handed it over by a detour. A client is local only by a loopback address on the wire (Peer): a
 // connection with no known one, or with this machine's address on a network, is a remote one.
 func (d *selfDialer) inbound(ctx context.Context) string {
+	// a destination the configuration chose (a DNS server's address) is no client's, whoever's query opened it
+	if ctx.Value(configDestinationKey{}) != nil {
+		return ""
+	}
 	metadata := adapter.ContextFrom(ctx)
 	if metadata == nil {
 		return ""
@@ -188,6 +224,9 @@ func (d *selfDialer) refuse(address netip.Addr) string {
 	}
 	if d.reaches(address) {
 		return selfMachine
+	}
+	if d.broadcasts(address) {
+		return selfBroadcast
 	}
 	return ""
 }
@@ -293,8 +332,17 @@ func (d *selfDialer) DialParallelNetwork(ctx context.Context, network string, de
 	return d.dialer.DialParallelNetwork(ctx, network, destination, destinationAddresses, strategy, fallbackDelay)
 }
 
+// placeholder: a packet association opened for 0.0.0.0:0 (the legacy UoT's) names no destination yet; each datagram
+// is asked for by its own address.
+func placeholder(destination M.Socksaddr) M.Socksaddr {
+	if destination.IsIP() && destination.Addr.IsUnspecified() && destination.Port == 0 {
+		return M.Socksaddr{}
+	}
+	return destination
+}
+
 func (d *selfDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	inbound, _, err := d.others(ctx, destination, nil)
+	inbound, _, err := d.others(ctx, placeholder(destination), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +354,7 @@ func (d *selfDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) 
 }
 
 func (d *selfDialer) ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy) (net.PacketConn, netip.Addr, error) {
-	inbound, destinationAddresses, err := d.others(ctx, destination, destinationAddresses)
+	inbound, destinationAddresses, err := d.others(ctx, placeholder(destination), destinationAddresses)
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
@@ -329,7 +377,9 @@ type selfPacketConn struct {
 	dialer  *selfDialer
 	inbound string
 	access  sync.Mutex
-	asked   map[netip.Addr]bool
+	asked   map[netip.Addr]*list.Element
+	order   *list.List
+	seen    uint64
 	told    atomic.Bool
 }
 
@@ -339,8 +389,15 @@ func (d *selfDialer) packetConn(ctx context.Context, inbound string, conn net.Pa
 		ctx:           ctx,
 		dialer:        d,
 		inbound:       inbound,
-		asked:         make(map[netip.Addr]bool),
+		asked:         make(map[netip.Addr]*list.Element),
+		order:         list.New(),
+		seen:          d.generation.Load(),
 	}
+}
+
+type selfVerdict struct {
+	address netip.Addr
+	refused bool
 }
 
 // drop: the answer for an address is asked once for an association (a question to the kernel costs more than the
@@ -358,17 +415,34 @@ func (c *selfPacketConn) drop(destination M.Socksaddr) bool {
 	}
 	address := destination.Addr.Unmap()
 	c.access.Lock()
-	refused, known := c.asked[address]
+	// the verdicts are of the network of their time: a change of the interfaces forgets them
+	if generation := c.dialer.generation.Load(); generation != c.seen {
+		c.seen = generation
+		clear(c.asked)
+		c.order.Init()
+	}
+	var (
+		refused bool
+		reason  string
+	)
+	element, known := c.asked[address]
+	if known {
+		c.order.MoveToFront(element)
+		refused = element.Value.(selfVerdict).refused
+	}
 	c.access.Unlock()
-	var reason string
 	if !known {
 		reason = c.dialer.refuse(address)
 		refused = reason != ""
 		c.access.Lock()
-		if len(c.asked) >= selfAsked {
-			clear(c.asked)
+		if _, again := c.asked[address]; !again {
+			c.asked[address] = c.order.PushFront(selfVerdict{address, refused})
+			for c.order.Len() > selfAsked {
+				oldest := c.order.Back()
+				delete(c.asked, oldest.Value.(selfVerdict).address)
+				c.order.Remove(oldest)
+			}
 		}
-		c.asked[address] = refused
 		c.access.Unlock()
 	}
 	if !refused {

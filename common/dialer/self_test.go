@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -163,6 +164,7 @@ func selfTest(inbounds, remote []string) (*selfDialer, *selfUnder) {
 		}
 	}
 	d.reaches = func(address netip.Addr) bool { return address.WithZone("") == netip.MustParseAddr(selfKernel) }
+	d.broadcasts = func(netip.Addr) bool { return false }
 	return d, under
 }
 
@@ -595,4 +597,102 @@ func TestSelfPacketNoAddress(t *testing.T) {
 	require.NoError(t, bufio.NewPacketConn(conn).WritePacket(buf.As([]byte("ping")), M.ParseSocksaddrHostPort("other.test", 53)))
 	require.NoError(t, bufio.NewPacketConn(conn).WritePacket(buf.As([]byte("ping")), M.Socksaddr{}))
 	require.Empty(t, socket.taken())
+}
+
+// The kernel's own answer for a broadcast, with no interface list (Android's case): the address of a subnet's end is
+// refused for the connect a socket without SO_BROADCAST is denied, and a host's unicast address is not.
+func TestSelfBroadcastKernel(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("the kernel is asked on linux")
+	}
+	d := newSelfDialer(context.Background(), &selfUnder{}, RefuseSelf{Inbounds: []string{"in"}})
+	require.Equal(t, selfBroadcast, d.refuse(netip.MustParseAddr("255.255.255.255")))
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Skip("this machine's interfaces are not read: ", err)
+	}
+	var tried int
+	for _, networkInterface := range interfaces {
+		if networkInterface.Flags&net.FlagUp == 0 || networkInterface.Flags&net.FlagLoopback != 0 || networkInterface.Flags&net.FlagBroadcast == 0 {
+			continue
+		}
+		addresses, _ := networkInterface.Addrs()
+		for _, address := range addresses {
+			prefix, err := netip.ParsePrefix(address.String())
+			if err != nil || !prefix.Addr().Is4() || prefix.Bits() > 30 {
+				continue
+			}
+			end := lastAddress(prefix.Masked())
+			require.True(t, reachesBroadcast(end), "the broadcast of %s: %s", networkInterface.Name, end)
+			require.Equal(t, selfBroadcast, d.refuse(end), end.String())
+			require.False(t, reachesBroadcast(prefix.Addr()), "an address of %s", networkInterface.Name)
+			tried++
+		}
+	}
+	t.Log("subnet broadcasts tried: ", tried)
+}
+
+// A packet association opened for the legacy UoT's 0.0.0.0:0 has no destination yet: it is let, its datagrams are
+// asked each; a stream or an association for an unspecified address with a port is not.
+func TestSelfPlaceholder(t *testing.T) {
+	t.Parallel()
+	d, under := selfTest([]string{"in"}, nil)
+	ctx := selfContext("in", "192.0.2.7")
+	conn, err := d.ListenPacket(ctx, M.ParseSocksaddrHostPort("0.0.0.0", 0))
+	require.NoError(t, err)
+	socket := under.packets[len(under.packets)-1]
+	_, err = conn.WriteTo([]byte("ping"), M.ParseSocksaddrHostPort("127.0.0.1", 53).UDPAddr())
+	require.NoError(t, err)
+	_, err = conn.WriteTo([]byte("ping"), M.ParseSocksaddrHostPort("192.0.2.1", 53).UDPAddr())
+	require.NoError(t, err)
+	require.Equal(t, []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:53")}, socket.taken())
+	_, _, err = d.ListenSerialNetworkPacket(ctx, M.ParseSocksaddrHostPort("0.0.0.0", 0), nil, nil)
+	require.NoError(t, err)
+	_, err = d.ListenPacket(ctx, M.ParseSocksaddrHostPort("0.0.0.0", 53))
+	require.ErrorContains(t, err, selfMachine)
+	_, err = d.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("0.0.0.0", 0))
+	require.ErrorContains(t, err, selfMachine)
+}
+
+// The verdicts of an association are kept for its latest destinations, not wholesale for 64 and then none: an
+// address asked again and again is asked once, and a change of the interfaces makes them all be asked again.
+func TestSelfVerdicts(t *testing.T) {
+	t.Parallel()
+	d, under := selfTest([]string{"in"}, nil)
+	var (
+		access sync.Mutex
+		asked  = make(map[netip.Addr]int)
+		own    = netip.MustParseAddr("203.0.113.77")
+	)
+	d.reaches = func(address netip.Addr) bool {
+		access.Lock()
+		defer access.Unlock()
+		asked[address]++
+		return address == own && asked[address] > 1
+	}
+	conn, err := d.ListenPacket(selfContext("in", "192.0.2.7"), M.ParseSocksaddrHostPort("198.51.100.1", 53))
+	require.NoError(t, err)
+	socket := under.packets[len(under.packets)-1]
+	hot := netip.MustParseAddr("198.18.0.1")
+	write := func(address netip.Addr) {
+		_, err := conn.WriteTo([]byte("ping"), net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, 53)))
+		require.NoError(t, err)
+	}
+	for index := range 3 * selfAsked {
+		write(hot)
+		write(netip.AddrFrom4([4]byte{198, 19, byte(index >> 8), byte(index)}))
+	}
+	require.Equal(t, 1, asked[hot], "an address in use stays among the verdicts")
+	require.LessOrEqual(t, len(conn.(*selfPacketConn).asked), selfAsked)
+	require.LessOrEqual(t, conn.(*selfPacketConn).order.Len(), selfAsked)
+	socket.taken()
+	// "not self" is kept, until the interfaces change: the address is this machine's from the second question on
+	write(own)
+	write(own)
+	require.Len(t, socket.taken(), 2)
+	d.generation.Add(1)
+	write(own)
+	require.Empty(t, socket.taken())
+	require.Equal(t, 2, asked[own])
 }

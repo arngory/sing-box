@@ -54,7 +54,15 @@ type _DirectOutboundOptions struct {
 	// TCP listener did not accept it for: QUIC, a datagram, a TUN, naive) is a remote one; so is a datagram of a
 	// direct inbound's UDP association unless its listener is bound to a loopback address (whose datagrams all
 	// come from this machine): a source address can be forged, so a loopback client of a 0.0.0.0 listener is
-	// a remote one too
+	// a remote one too; and a loopback-bound listener is "this machine's" only where the kernel drops martians
+	// (route_localnet=1 with rp_filter 0 or 2, as an OpenWrt DNAT to 127.0.0.1 sets up, lets another host's
+	// datagram in). The broadcast addresses of the subnets are asked of the kernel on linux (a connect without
+	// SO_BROADCAST is refused for them), and an interface's own addresses by the source the kernel names for them,
+	// so neither needs the interface list; the network and anycast addresses of a prefix do, which Android does not
+	// give. A DNS server's connection is made by the configuration, not for a client: the check leaves it.
+	// What is not "this machine": the addresses of the host-only guests it serves (docker0, br-*, virbr0: a
+	// container at 172.17.0.2 whose port is published on 127.0.0.1) are others' hosts. Keep a client of an
+	// inbound away from them with a route rule, an ip_cidr of those subnets, after the resolve, to reject
 	// An inbound or endpoint that is not in the configuration fails the start. Not with netns
 	RefuseSelfInbounds       badoption.Listable[string] `json:"refuse_self_inbounds,omitempty"`
 	RefuseSelfRemoteInbounds badoption.Listable[string] `json:"refuse_self_remote_inbounds,omitempty"`

@@ -2,6 +2,8 @@ package direct_test
 
 import (
 	"context"
+	"github.com/miekg/dns"
+	C "github.com/sagernet/sing-box/constant"
 	"io"
 	"net"
 	"net/netip"
@@ -34,6 +36,7 @@ type selfServers struct {
 	packets  chan netip.Addr
 	accepted atomic.Int32
 	ports    map[string]int
+	dns      string
 }
 
 func startSelfServers(t *testing.T) *selfServers {
@@ -149,7 +152,7 @@ func selfCoreRoute(t *testing.T, servers *selfServers, outbound, more, rules str
 	var options option.Options
 	require.NoError(t, options.UnmarshalJSONContext(ctx, []byte(`{
 		"log": {"disabled": true},
-		"dns": {"servers": [{"type": "hosts", "tag": "names", "predefined": {`+names+`}}]},
+		"dns": {"servers": [`+servers.dns+`{"type": "hosts", "tag": "names", "predefined": {`+names+`}}]},
 		"inbounds": [`+inbounds[:len(inbounds)-1]+`],
 		"outbounds": [`+outbound+`],
 		"route": {"rules": [`+rules+`]}
@@ -440,12 +443,8 @@ func TestOutboundRefuseSelfNoAddress(t *testing.T) {
 			<-servers.packets
 		}
 		_, err = conn.WriteTo([]byte("ping"), &net.UDPAddr{Port: int(servers.udp)})
-		if guarded {
-			require.NoError(t, err, who)
-		}
-		if guarded {
-			require.False(t, servers.arrived(300*time.Millisecond), who)
-		}
+		require.NoError(t, err, who)
+		require.Equal(t, !guarded, servers.arrived(300*time.Millisecond), who)
 		conn.Close()
 	}
 }
@@ -611,6 +610,55 @@ func TestOutboundRefuseSelfUDPInbound(t *testing.T) {
 		require.Equal(t, listen == "127.0.0.1", send("127.0.0.1", "127.0.0.1"), "a loopback client of a listener on %s", listen)
 		if listen == "0.0.0.0" {
 			require.False(t, send(servers.network.String(), servers.network.String()), "a client on a network's address")
+		}
+	}
+}
+
+// A DNS server's address is the configuration's, not the client's: one at 127.0.0.1 that detours to a direct outbound
+// with refuse_self is reached for a query of a listed inbound as for any other, whichever opened the connection first.
+func TestOutboundRefuseSelfDNSServer(t *testing.T) {
+	answers := make(chan struct{}, 64)
+	server, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { server.Close() })
+	go func() {
+		buffer := make([]byte, 1500)
+		for {
+			n, from, err := server.ReadFrom(buffer)
+			if err != nil {
+				return
+			}
+			var query dns.Msg
+			if query.Unpack(buffer[:n]) != nil {
+				continue
+			}
+			response := new(dns.Msg)
+			response.SetReply(&query)
+			if query.Question[0].Qtype == dns.TypeA {
+				response.Answer = append(response.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("192.0.2.99"),
+				})
+			}
+			packed, _ := response.Pack()
+			server.WriteTo(packed, from)
+			answers <- struct{}{}
+		}
+	}()
+	for _, order := range [][]string{{"free", "forward"}, {"forward", "free"}, {"forward"}} {
+		servers := startSelfServers(t)
+		servers.dns = `{"type": "udp", "tag": "resolver", "server": "127.0.0.1", "server_port": ` +
+			strconv.Itoa(server.LocalAddr().(*net.UDPAddr).Port) + `, "detour": "direct"},`
+		ctx, _, err := selfCore(t, servers, selfOutbound)
+		require.NoError(t, err, order)
+		transport, loaded := service.FromContext[adapter.DNSTransportManager](ctx).Transport("resolver")
+		require.True(t, loaded)
+		for _, who := range order {
+			addresses, err := service.FromContext[adapter.DNSRouter](ctx).Lookup(selfFrom(ctx, who, "192.0.2.7"), "name.test", adapter.DNSQueryOptions{
+				Transport: transport, Strategy: C.DomainStrategyIPv4Only, DisableCache: true,
+			})
+			require.NoError(t, err, "%v: from %s", order, who)
+			require.Equal(t, []netip.Addr{netip.MustParseAddr("192.0.2.99")}, addresses, "%v: from %s", order, who)
 		}
 	}
 }
