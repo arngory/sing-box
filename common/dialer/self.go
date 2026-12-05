@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -160,7 +161,8 @@ func (d *selfDialer) refuse(address netip.Addr) string {
 			prefix = netip.PrefixFrom(own, prefix.Bits()).Masked()
 			// a loopback interface's prefix is this machine's whole, of any length (a /31 or /32 alias too); a
 			// link-scoped one (macOS: lo0 has fe80::1/64) only on that interface's own link, as zones are stripped
-			if loopback && prefix.Contains(bare) && (!own.Is6() || !own.IsLinkLocalUnicast() || address.Zone() == networkInterface.Name) {
+			// (the zone is the interface's name or its index, as a dialer takes both; none says no link: refused as lo's)
+			if loopback && prefix.Contains(bare) && (!own.Is6() || !own.IsLinkLocalUnicast() || zoneIs(address.Zone(), networkInterface)) {
 				return selfMachine
 			}
 			if own.Is6() && !own.Is4In6() && prefix.Bits() <= 126 && bare == prefix.Addr() {
@@ -180,6 +182,12 @@ func (d *selfDialer) refuse(address netip.Addr) string {
 		return selfMachine
 	}
 	return ""
+}
+
+// zoneIs: a zone names an interface by its name or its index (a connect takes "lo0" and "1" alike); none, which is
+// ambiguous, counts as the interface asked about, so that what is refused is never let by a guess of the kernel's.
+func zoneIs(zone string, networkInterface control.Interface) bool {
+	return zone == "" || zone == networkInterface.Name || zone == strconv.Itoa(networkInterface.Index)
 }
 
 // lastAddress is the broadcast address of an IPv4 prefix.

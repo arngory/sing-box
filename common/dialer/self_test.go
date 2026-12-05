@@ -530,18 +530,20 @@ func TestSelfLoopbackLinkLocal(t *testing.T) {
 	t.Parallel()
 	d, _ := selfTest([]string{"in"}, nil)
 	d.interfaces = func() []control.Interface {
-		return []control.Interface{{Name: "lo0", Flags: net.FlagLoopback, Addresses: []netip.Prefix{
-			netip.MustParsePrefix("127.0.0.1/8"), netip.MustParsePrefix("fe80::1/64"),
-		}}}
+		return []control.Interface{
+			{Name: "lo0", Index: 1, Flags: net.FlagLoopback, Addresses: []netip.Prefix{
+				netip.MustParsePrefix("127.0.0.1/8"), netip.MustParsePrefix("fe80::1/64"),
+			}},
+			{Name: "en0", Index: 4},
+		}
 	}
-	for _, address := range []string{"fe80::1", "fe80::1%en0", "fe80::2%lo0"} {
+	// the exact address, lo0 by name or by index, and no zone (ambiguous: the kernel may pick lo0's)
+	for _, address := range []string{"fe80::1", "fe80::1%en0", "fe80::2%lo0", "fe80::2%1", "fe80::2"} {
 		require.Equal(t, selfMachine, d.refuse(netip.MustParseAddr(address)), address)
 	}
-	for _, address := range []string{"fe80::2%en0", "fe80::abcd%en1"} {
+	for _, address := range []string{"fe80::2%en0", "fe80::abcd%en1", "fe80::2%4", "fe80::2%7"} {
 		require.Empty(t, d.refuse(netip.MustParseAddr(address)), address)
 	}
-	// without a zone no link is known: refused as another's or this one's
-	require.Equal(t, selfLinkLocal, d.refuse(netip.MustParseAddr("fe80::2")))
 }
 
 // A datagram with no valid address is dropped, not let through: a net.UDPAddr of a nil IP is the unspecified
