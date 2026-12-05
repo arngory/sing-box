@@ -1313,9 +1313,12 @@ func TestKnockUDPFlowHedgesAfterNetworkChange(t *testing.T) {
 	}
 }
 
-// quicLike writes to the flow as a QUIC client repeats its Initial, at 0, 1, 3 and 7 s (a PTO of 1 s, doubled), and
-// reports when the first answer came (false: none by within).
-func quicLike(conn net.PacketConn, destination M.Socksaddr, within time.Duration) (time.Duration, bool) {
+// quicLike writes to the flow as a QUIC client repeats its Initial, at 0, 1, 3 and 7 s (a PTO of 1 s, doubled), or at
+// the times given, and reports when the first answer came (false: none by within).
+func quicLike(conn net.PacketConn, destination M.Socksaddr, within time.Duration, repeats ...time.Duration) (time.Duration, bool) {
+	if len(repeats) == 0 {
+		repeats = []time.Duration{0, time.Second, 3 * time.Second, 7 * time.Second}
+	}
 	started := time.Now()
 	answered := make(chan time.Duration, 1)
 	go func() {
@@ -1326,7 +1329,7 @@ func quicLike(conn net.PacketConn, destination M.Socksaddr, within time.Duration
 		}
 		close(answered)
 	}()
-	for _, at := range []time.Duration{0, time.Second, 3 * time.Second, 7 * time.Second} {
+	for _, at := range repeats {
 		select {
 		case took, ok := <-answered:
 			return took, ok
@@ -1357,7 +1360,15 @@ func TestKnockUDPFlowReplayAfterHedge(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close()
-			took, ok := quicLike(conn, destination, 10*time.Second)
+			// the Initial's repeats at 0, 1, 3 s; where bare TCP hedges at 3 s (the first write's 3 s), the third
+			// repeat comes at the same instant as that knock, and an answer to it may be the knock's (a datagram
+			// sent just before it, processed just after) or not: no carrier can be credited from that, and the
+			// repeat is moved to 2.7 s, which the node, still shut, does not answer
+			repeats := []time.Duration{0, time.Second, 3 * time.Second, 7 * time.Second}
+			if c.arrives == CarrierTCP {
+				repeats[2] = 2700 * time.Millisecond
+			}
+			took, ok := quicLike(conn, destination, 10*time.Second, repeats...)
 			time.Sleep(50 * time.Millisecond)
 			t.Logf("first answer %v after the first write; knocks udp %d tls %d tcp %d", took.Round(10*time.Millisecond),
 				node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP))
