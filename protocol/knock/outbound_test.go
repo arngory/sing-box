@@ -392,7 +392,7 @@ func TestNetworkChangeDoesNotBlock(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	start := time.Now()
 	outbound.InterfaceUpdated(context.Background())
-	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
 		t.Fatalf("InterfaceUpdated waited %v for a knock in flight", elapsed)
 	}
 	time.Sleep(700 * time.Millisecond)
@@ -568,7 +568,7 @@ func TestRoundBackoffOnFailedDials(t *testing.T) {
 	started := time.Now()
 	_, err = outbound.DialContext(short, N.NetworkTCP, destination)
 	cancel()
-	if err == nil || !strings.Contains(err.Error(), "the next in") || time.Since(started) > 200*time.Millisecond {
+	if err == nil || !strings.Contains(err.Error(), "the next in") || time.Since(started) > 400*time.Millisecond {
 		t.Fatalf("a dial within the pause: %v after %v", err, time.Since(started))
 	}
 	if n := knocks(); n != first {

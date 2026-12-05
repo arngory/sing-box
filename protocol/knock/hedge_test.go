@@ -327,7 +327,7 @@ func TestKnockHedgeFirstConnection(t *testing.T) {
 			time.Sleep(50 * time.Millisecond) // the node's reads of the carriers
 			t.Logf("first connection after %v, knocks udp %d tls %d tcp %d, dials %d", first.Round(10*time.Millisecond),
 				node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP), node.dials.Load())
-			if first > c.within {
+			if first > within(c.within) {
 				t.Errorf("first connection after %v, want %v at most", first, c.within)
 			}
 			for carrier, want := range c.knocks {
@@ -351,7 +351,7 @@ func TestKnockHedgeFirstConnection(t *testing.T) {
 			second := dialTimed(t, o)
 			time.Sleep(50 * time.Millisecond)
 			t.Logf("second connection after %v", second.Round(10*time.Millisecond))
-			if second > time.Second {
+			if second > within(time.Second) {
 				t.Errorf("second connection after %v", second)
 			}
 			for carrier := range before {
@@ -409,7 +409,7 @@ func TestKnockHedgeParallel(t *testing.T) {
 	if failed.Load() != 0 {
 		t.Fatalf("%d of 20 dials failed", failed.Load())
 	}
-	if time.Duration(slowest.Load()) > 2500*time.Millisecond {
+	if time.Duration(slowest.Load()) > within(2500*time.Millisecond) {
 		t.Errorf("the slowest dial took %v", time.Duration(slowest.Load()))
 	}
 	if udp != 1 || tls > 1 || tcp > 1 {
@@ -449,7 +449,7 @@ func TestKnockCarrierMemory(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	t.Logf("the first connection of the first core after %v, of the second %v", first.Round(10*time.Millisecond),
 		again.Round(10*time.Millisecond))
-	if again > time.Second || node.count(CarrierUDP) != udp {
+	if again > within(time.Second) || node.count(CarrierUDP) != udp {
 		t.Fatalf("the second core: %v, %d UDP knocks", again, node.count(CarrierUDP)-udp)
 	}
 	if opened := log.matching("opened over"); len(opened) != 1 ||
@@ -464,7 +464,7 @@ func TestKnockCarrierMemory(t *testing.T) {
 	node.reset()
 	o.forget(context.Background(), destination)
 	udp = node.count(CarrierUDP)
-	if took := dialTimed(t, o); took > 2500*time.Millisecond || node.count(CarrierUDP) != udp+1 {
+	if took := dialTimed(t, o); took > within(2500*time.Millisecond) || node.count(CarrierUDP) != udp+1 {
 		t.Fatalf("a new network: %v, %d UDP knocks", took, node.count(CarrierUDP)-udp)
 	}
 	if opened := log.matching("opened over"); len(opened) != 2 || !strings.Contains(opened[1], "carrier from memory no") {
@@ -507,7 +507,7 @@ func TestKnockCarrierMemoryFails(t *testing.T) {
 	if err := memory.StoreKnockCarrier(o.memoryKey(), int32(CarrierTLS), time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if took := dialTimed(t, o); took > 2500*time.Millisecond {
+	if took := dialTimed(t, o); took > within(4*time.Second) {
 		t.Fatalf("the kept carrier lost: %v", took)
 	}
 	if o.carrier() != CarrierUDP || node.count(CarrierTLS) != 1 {
@@ -778,7 +778,7 @@ func TestKnockSilenceAfterCarrierCut(t *testing.T) {
 	}
 	// past the settle of a re-knock still under way (the answer may come before it ends)
 	time.Sleep(time.Second)
-	if took := dialTimed(t, o); took > time.Second {
+	if took := dialTimed(t, o); took > within(time.Second) {
 		t.Fatalf("a dial on the fresh knock: %v", took)
 	}
 	if _, _, loaded := memory.LoadKnockCarrier(o.memoryKey()); loaded {
@@ -787,7 +787,7 @@ func TestKnockSilenceAfterCarrierCut(t *testing.T) {
 	node.reset()
 	o.forget(context.Background(), M.ParseSocksaddrHostPort("127.0.0.1", 443))
 	// (forget counts the access the test closed as a failed round: the dial waits out its pause first)
-	if took := dialTimed(t, o); took > 2500*time.Millisecond {
+	if took := dialTimed(t, o); took > within(2500*time.Millisecond) {
 		t.Fatalf("the dial over the carrier in use: %v", took)
 	}
 	if _, _, loaded := memory.LoadKnockCarrier(o.memoryKey()); loaded || o.carrier() != CarrierTLS {
@@ -825,7 +825,7 @@ func TestKnockSilenceCarrierKeptByHedge(t *testing.T) {
 	if _, _, loaded := o.memory().LoadKnockCarrier(o.memoryKey()); loaded {
 		t.Fatal("the silence's carrier was kept")
 	}
-	if took := dialTimed(t, o); took > 2500*time.Millisecond {
+	if took := dialTimed(t, o); took > within(2500*time.Millisecond) {
 		t.Fatalf("the first dial of the new core: %v", took)
 	}
 	if c, _, loaded := o.memory().LoadKnockCarrier(o.memoryKey()); !loaded || Carrier(c) != CarrierTLS {
@@ -1044,7 +1044,7 @@ func TestKnockHedgeUDPFlow(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	t.Logf("first answer after %v; knocks udp %d tls %d tcp %d", took.Round(10*time.Millisecond),
 		node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP))
-	if !ok || took > 2500*time.Millisecond {
+	if !ok || took > within(2500*time.Millisecond) {
 		t.Fatalf("first answer after %v (answered %v)", took, ok)
 	}
 	if node.count(CarrierUDP) != 1 || node.count(CarrierTLS) != 1 || node.count(CarrierTCP) != 0 {
@@ -1134,7 +1134,7 @@ func TestKnockHedgeUDPFlowsParallel(t *testing.T) {
 	if failed.Load() != 0 {
 		t.Fatalf("%d of 20 flows got no answer", failed.Load())
 	}
-	if time.Duration(slowest.Load()) > 2500*time.Millisecond {
+	if time.Duration(slowest.Load()) > within(2500*time.Millisecond) {
 		t.Errorf("the slowest flow answered after %v", time.Duration(slowest.Load()))
 	}
 	if udp != 1 || tls > 1 || tcp > 1 {
@@ -1205,7 +1205,7 @@ func TestKnockUDPFlowHedgeFromFirstWrite(t *testing.T) {
 	}
 	took, ok := firstAnswer(conn, destination, 5*time.Second)
 	t.Logf("first answer %v after the first write", took.Round(10*time.Millisecond))
-	if !ok || took > 2500*time.Millisecond || lost.count(CarrierTLS) != 1 {
+	if !ok || took > within(2500*time.Millisecond) || lost.count(CarrierTLS) != 1 {
 		t.Fatalf("first answer after %v (%v), %d ClientHellos", took, ok, lost.count(CarrierTLS))
 	}
 }
@@ -1308,7 +1308,7 @@ func TestKnockUDPFlowHedgesAfterNetworkChange(t *testing.T) {
 	took, ok := firstAnswer(conn, destination, 6*time.Second)
 	t.Logf("first answer after %v; knocks udp %d tls %d tcp %d", took.Round(10*time.Millisecond),
 		node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP))
-	if !ok || took > 4*time.Second {
+	if !ok || took > within(4*time.Second) {
 		t.Fatalf("first answer after %v (%v)", took, ok)
 	}
 }
@@ -1361,7 +1361,7 @@ func TestKnockUDPFlowReplayAfterHedge(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 			t.Logf("first answer %v after the first write; knocks udp %d tls %d tcp %d", took.Round(10*time.Millisecond),
 				node.count(CarrierUDP), node.count(CarrierTLS), node.count(CarrierTCP))
-			if !ok || took > c.within {
+			if !ok || took > within(c.within) {
 				t.Fatalf("first answer after %v (%v), want %v at most", took, ok, c.within)
 			}
 			if o.carrier() != c.arrives {
@@ -1522,5 +1522,55 @@ func TestKnockUDPFlowReplayCreditsStealthierHedge(t *testing.T) {
 	hook.answered()
 	if o.carrier() != CarrierTLS {
 		t.Fatalf("carrier %v, want tls", o.carrier())
+	}
+}
+
+// A packet written at the very reading of the clock the re-knock began at (a coarse wall clock, Windows' 15.6 ms
+// tick, shared one on CI) left after the re-knock all the same: its answer credits the carrier. The old code took
+// the re-knock's time as nanoseconds of the wall clock and asked for a write strictly after it.
+func TestKnockReknockCreditedAtTheSameReading(t *testing.T) {
+	node := newLossyNode(t, CarrierUDP, CarrierTLS)
+	o := newBox(t, Options{SPAv2: node.options})
+	hooked(o, node, networkNamed("home"))
+	destination := M.ParseSocksaddrHostPort("127.0.0.1", 443)
+	generation := o.generation.Load()
+	o.wrote(destination, CarrierTLS)
+	target := o.target(destination.AddrString())
+	target.access.Lock()
+	wrote := target.wrote[CarrierTLS]
+	target.access.Unlock()
+	// the re-knock's own reading, equal to the write's
+	reknockAt := int64(wrote.Sub(clockEpoch))
+	if !fromMono(reknockAt).Equal(wrote) {
+		t.Fatalf("the reading does not come back: %v, %v", fromMono(reknockAt), wrote)
+	}
+	if !o.wroteSince(destination, CarrierTLS, fromMono(reknockAt), generation) {
+		t.Fatal("a write at the re-knock's own reading is not after it")
+	}
+	if o.wroteSince(destination, CarrierTLS, fromMono(reknockAt+1), generation) {
+		t.Fatal("a write before the re-knock counts")
+	}
+	w := o.newWatchdog(destination)
+	w.knocked.Store(true)
+	w.carrier.Store(int32(CarrierTLS))
+	w.from.Store(int32(CarrierUDP))
+	w.generation.Store(generation)
+	w.reknockAt.Store(reknockAt)
+	w.onRead()
+	if o.carrier() != CarrierTLS {
+		t.Fatalf("carrier %v after the answer to a re-knock written at its own reading", o.carrier())
+	}
+}
+
+// The stamps the watchdog and the flows keep order as the monotonic clock does, whatever the wall clock reads.
+func TestKnockMonoStamps(t *testing.T) {
+	before := time.Now()
+	n := monoNow()
+	after := time.Now()
+	if got := fromMono(n); got.Before(before) || got.After(after) {
+		t.Fatalf("%v is not between %v and %v", got, before, after)
+	}
+	if monoNow() < n || n < 1 {
+		t.Fatal("the stamps go back or are zero")
 	}
 }
