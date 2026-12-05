@@ -39,6 +39,8 @@ type testServer struct {
 	// the next sessions whose handshake is never answered: KCP acknowledges their segments, Noise stays silent, as
 	// a node that forgot the ClientID after the first segment
 	silent atomic.Int32
+	// the queries that reached it
+	queries atomic.Int64
 }
 
 func startTestServer(t *testing.T, domain string) (*testServer, string) {
@@ -91,6 +93,7 @@ func (s *testServer) serveDNS() {
 		if err != nil {
 			return
 		}
+		s.queries.Add(1)
 		query, err := dns.MessageFromWireFormat(buf[:n])
 		if err != nil || len(query.Question) != 1 {
 			continue

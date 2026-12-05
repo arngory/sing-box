@@ -47,6 +47,9 @@ type dohTransport struct {
 	access      sync.Mutex
 	connections map[*dohConn]struct{}
 	closed      bool
+	// ended by Close, and the dials under way with it
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func (c *Client) newDoHTransport(readIdleTimeout, pingTimeout time.Duration) *dohTransport {
@@ -54,9 +57,12 @@ func (c *Client) newDoHTransport(readIdleTimeout, pingTimeout time.Duration) *do
 	http2Config, http1Config := c.tls.Clone(), c.tls.Clone()
 	http2Config.SetNextProtos([]string{http2.NextProtoTLS, "http/1.1"})
 	http1Config.SetNextProtos([]string{"http/1.1"})
-	transport := &dohTransport{connections: make(map[*dohConn]struct{})}
+	ctx, cancel := context.WithCancel(c.ctx)
+	transport := &dohTransport{connections: make(map[*dohConn]struct{}), ctx: ctx, cancel: cancel}
 	transport.http2Transport = &http2.Transport{
 		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.STDConfig) (net.Conn, error) {
+			ctx, cancel := transport.dialContext(ctx)
+			defer cancel()
 			conn, err := c.dialTLS(ctx, http2Config)
 			if err != nil {
 				return nil, err
@@ -76,6 +82,8 @@ func (c *Client) newDoHTransport(readIdleTimeout, pingTimeout time.Duration) *do
 	}
 	transport.http1Transport = &http.Transport{
 		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			ctx, cancel := transport.dialContext(ctx)
+			defer cancel()
 			conn, err := c.dialTLS(ctx, http1Config)
 			if err != nil {
 				return nil, err
@@ -109,6 +117,22 @@ func (t *dohTransport) RoundTrip(request *http.Request) (*http.Response, error) 
 	return t.http1Transport.RoundTrip(request)
 }
 
+// dialContext is ctx ended by Close too. net/http dials apart from the request, for the connection to serve the next
+// one, and HTTP/2 redials for the queries of the connections Close ended: such a dial outlived the transport, on a dead
+// path by its own timeout, and one that went through reached the resolver after Close.
+func (t *dohTransport) dialContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(t.ctx, cancel)
+	if t.ctx.Err() != nil {
+		// closed already: AfterFunc calls cancel in a goroutine of its own, maybe after the dial began
+		cancel()
+	}
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (t *dohTransport) track(conn net.Conn) (net.Conn, error) {
 	tracked := &dohConn{Conn: conn, transport: t}
 	t.access.Lock()
@@ -123,6 +147,7 @@ func (t *dohTransport) track(conn net.Conn) (net.Conn, error) {
 
 // Close closes every connection to the resolver, the queries on them ending with it.
 func (t *dohTransport) Close() error {
+	t.cancel()
 	t.access.Lock()
 	connections := t.connections
 	t.connections, t.closed = nil, true

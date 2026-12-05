@@ -148,6 +148,8 @@ func parseRetryAfter(value string, now time.Time) time.Time {
 type tlsPacketConn struct {
 	dial      func(ctx context.Context) (net.Conn, error)
 	logger    logger.ContextLogger
+	ctx       context.Context // the redials', ended by Close
+	cancel    context.CancelFunc
 	done      chan struct{}
 	closeOnce sync.Once
 	conn      net.Conn
@@ -162,9 +164,12 @@ func newTLSPacketConn(ctx context.Context, dial func(ctx context.Context) (net.C
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel = context.WithCancel(ctx)
 	c := &tlsPacketConn{
 		dial:            dial,
 		logger:          logger,
+		ctx:             ctx,
+		cancel:          cancel,
 		done:            make(chan struct{}),
 		conn:            conn,
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0),
@@ -176,6 +181,7 @@ func newTLSPacketConn(ctx context.Context, dial func(ctx context.Context) (net.C
 func (c *tlsPacketConn) Close() error {
 	c.closeOnce.Do(func() {
 		close(c.done)
+		c.cancel()
 		c.connLock.Lock()
 		c.conn.Close()
 		c.connLock.Unlock()
@@ -209,14 +215,24 @@ func (c *tlsPacketConn) loop(conn net.Conn) {
 			return
 		default:
 		}
-		dialCtx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+		dialCtx, cancel := context.WithTimeout(c.ctx, dialTimeout)
 		newConn, err := c.dial(dialCtx)
 		cancel()
 		if err != nil {
-			c.logger.Debug("dnstt: DoT redial: ", err)
+			if c.ctx.Err() == nil {
+				c.logger.Debug("dnstt: DoT redial: ", err)
+			}
 			return
 		}
 		c.connLock.Lock()
+		select {
+		case <-c.done:
+			// closed while it dialed
+			c.connLock.Unlock()
+			newConn.Close()
+			return
+		default:
+		}
 		c.conn = newConn
 		c.connLock.Unlock()
 		conn = newConn
