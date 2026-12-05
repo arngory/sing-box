@@ -8,7 +8,6 @@ package dnstt
 import (
 	"context"
 	"net"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -360,7 +359,7 @@ func (c *Client) openTransport(ctx context.Context) (net.PacketConn, net.Addr, e
 		}
 		return packetConn, c.resolver.Address.UDPAddr(), nil
 	case ResolverDoT:
-		packetConn, err := newTLSPacketConn(c.ctx, c.dialTLS, c.logger)
+		packetConn, err := newTLSPacketConn(c.ctx, c.dialDoT, c.logger)
 		if err != nil {
 			return nil, nil, E.Cause(err, "connect to the DoT resolver")
 		}
@@ -373,14 +372,7 @@ func (c *Client) openTransport(ctx context.Context) (net.PacketConn, net.Addr, e
 		}
 		return packetConn, turbotunnel.DummyAddr{}, nil
 	default:
-		transport := &http.Transport{
-			DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return c.dialTLS(ctx)
-			},
-			MaxIdleConnsPerHost: dohSenders,
-			IdleConnTimeout:     90 * time.Second,
-			Proxy:               nil,
-		}
+		transport := c.newDoHTransport(dohReadIdleTimeout, dohPingTimeout)
 		return newHTTPPacketConn(transport, c.resolver.URL, c.logger), turbotunnel.DummyAddr{}, nil
 	}
 }
@@ -389,12 +381,18 @@ func (c *Client) dialTCP(ctx context.Context) (net.Conn, error) {
 	return c.dialer.DialContext(ctx, N.NetworkTCP, c.resolver.Address)
 }
 
-func (c *Client) dialTLS(ctx context.Context) (net.Conn, error) {
+func (c *Client) dialDoT(ctx context.Context) (net.Conn, error) {
+	return c.dialTLS(ctx, c.tls)
+}
+
+// dialTLS connects to the resolver by the client's dialer and does the handshake of config: the client's own for
+// DoT, for DoH with the ALPN of the HTTP version the connection is for.
+func (c *Client) dialTLS(ctx context.Context, config tls.Config) (tls.Conn, error) {
 	conn, err := c.dialer.DialContext(ctx, N.NetworkTCP, c.resolver.Address)
 	if err != nil {
 		return nil, err
 	}
-	tlsConn, err := tls.ClientHandshake(ctx, conn, c.tls)
+	tlsConn, err := tls.ClientHandshake(ctx, conn, config)
 	if err != nil {
 		conn.Close()
 		return nil, err
