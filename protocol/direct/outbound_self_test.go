@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ type selfServers struct {
 	loopback []netip.Addr
 	network  netip.Addr
 	packets  chan netip.Addr
+	accepted atomic.Int32
 }
 
 func startSelfServers(t *testing.T) *selfServers {
@@ -79,6 +81,7 @@ func startSelfServers(t *testing.T) *selfServers {
 				if err != nil {
 					return
 				}
+				servers.accepted.Add(1)
 				conn.Write([]byte("self"))
 				conn.Close()
 			}
@@ -119,6 +122,11 @@ func selfFreePort(t *testing.T) int {
 // selfCore is a whole core: three inbounds, of which the direct outbound refuses "forward" this machine always and
 // "shared" for clients that are not on loopback, and names that resolve here.
 func selfCore(t *testing.T, servers *selfServers, outbound string) (context.Context, adapter.Outbound, error) {
+	return selfCoreWith(t, servers, outbound, "")
+}
+
+// selfCoreWith: more inbounds (a JSON list ending in a comma) beside the three.
+func selfCoreWith(t *testing.T, servers *selfServers, outbound, more string) (context.Context, adapter.Outbound, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	ctx = include.Context(ctx)
@@ -126,7 +134,7 @@ func selfCore(t *testing.T, servers *selfServers, outbound string) (context.Cont
 	if servers.network.IsValid() {
 		names += `, "network.test": "` + servers.network.String() + `"`
 	}
-	var inbounds string
+	inbounds := more
 	for _, tag := range []string{"forward", "shared", "free"} {
 		inbounds += `{"type": "mixed", "tag": "` + tag + `", "listen": "127.0.0.1", "listen_port": ` + strconv.Itoa(selfFreePort(t)) + `},`
 	}
@@ -429,4 +437,79 @@ func TestOutboundRefuseSelfNoAddress(t *testing.T) {
 		}
 		conn.Close()
 	}
+}
+
+// A client's headers are its own: a websocket, http, httpupgrade or grpc transport, and the naive inbound, take the
+// source from X-Forwarded-For, so one of them under refuse_self_remote_inbounds is no start (under
+// refuse_self_inbounds it is: there the source says nothing). Without such a transport it is.
+func TestOutboundRefuseSelfHeaderSource(t *testing.T) {
+	servers := startSelfServers(t)
+	vmess := func(tag, transport string) string {
+		return `{"type": "vmess", "tag": "` + tag + `", "listen": "127.0.0.1", "listen_port": ` + strconv.Itoa(selfFreePort(t)) +
+			`, "users": [{"uuid": "5d4bd3e1-9a2b-4c64-a71e-0e1c1f4f1b2a"}]` + transport + `},`
+	}
+	for transport, headers := range map[string]string{
+		`, "transport": {"type": "ws"}`:          "ws",
+		`, "transport": {"type": "httpupgrade"}`: "httpupgrade",
+		`, "transport": {"type": "http"}`:        "http",
+		`, "transport": {"type": "grpc"}`:        "grpc",
+		``:                                       "",
+		`, "transport": {"type": "quic"}`:        "",
+	} {
+		more := vmess("sourced", transport)
+		_, _, err := selfCoreWith(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_remote_inbounds": ["sourced"]}`, more)
+		if headers == "" && transport == `, "transport": {"type": "quic"}` {
+			// quic wants TLS: not a start for another reason, and not for this one
+			if err != nil {
+				require.NotContains(t, err.Error(), "refuse_self_remote_inbounds")
+			}
+			continue
+		}
+		if headers != "" {
+			require.ErrorContains(t, err, "refuse_self_remote_inbounds: inbound/sourced takes its clients' source addresses from their headers", headers)
+		} else {
+			require.NoError(t, err)
+		}
+		_, _, err = selfCoreWith(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_inbounds": ["sourced"]}`, vmess("sourced", transport))
+		require.NoError(t, err, headers)
+	}
+}
+
+// What a client of an HTTP proxy that is open to a network writes in X-Forwarded-For is no address of its own: the
+// connection of a client that is not on loopback is refused whatever it says, and one that is on loopback is let.
+func TestOutboundRefuseSelfForwardedFor(t *testing.T) {
+	servers := startSelfServers(t)
+	if !servers.network.IsValid() {
+		t.Skip("no address of a network on this machine: no client of its own that is not on loopback")
+	}
+	port := selfFreePort(t)
+	more := `{"type": "mixed", "tag": "wide", "listen": "0.0.0.0", "listen_port": ` + strconv.Itoa(port) + `},`
+	_, _, err := selfCoreWith(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_remote_inbounds": ["wide"]}`, more)
+	require.NoError(t, err)
+	request := func(client netip.Addr, forwarded string) (string, bool) {
+		before := servers.accepted.Load()
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(client.String(), strconv.Itoa(port)), time.Second)
+		require.NoError(t, err)
+		defer conn.Close()
+		target := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(servers.tcp)))
+		header := ""
+		if forwarded != "" {
+			header = "X-Forwarded-For: " + forwarded + "\r\n"
+		}
+		_, err = conn.Write([]byte("GET http://" + target + "/ HTTP/1.1\r\nHost: " + target + "\r\n" + header + "Connection: close\r\n\r\n"))
+		require.NoError(t, err)
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		answer, _ := io.ReadAll(conn)
+		return string(answer), servers.accepted.Load() != before
+	}
+	// a client on the network's address: its source is not loopback whatever its header says
+	for _, forwarded := range []string{"", "127.0.0.1", "::1", "192.0.2.7, 127.0.0.1", "127.0.0.1, 192.0.2.7"} {
+		answer, reached := request(servers.network, forwarded)
+		require.False(t, reached, "X-Forwarded-For: %q: %s", forwarded, answer)
+	}
+	// a client on loopback is the machine's own program: let, and its header does not make it a remote one either
+	_, reached := request(netip.MustParseAddr("127.0.0.1"), "")
+	require.True(t, reached)
+	_, reached = request(netip.MustParseAddr("127.0.0.1"), "192.0.2.7")
+	require.True(t, reached)
 }

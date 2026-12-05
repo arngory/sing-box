@@ -98,7 +98,12 @@ func (d *selfDialer) inbound(ctx context.Context) string {
 	if metadata == nil {
 		return ""
 	}
-	local := metadata.Source.Addr.Unmap().IsLoopback()
+	// the address on the wire where an inbound keeps it (an HTTP proxy's Source is its client's X-Forwarded-For)
+	client := metadata.Source
+	if metadata.Peer.IsValid() {
+		client = metadata.Peer
+	}
+	local := client.Addr.Unmap().IsLoopback()
 	for _, tag := range [2]string{metadata.Inbound, metadata.LastInbound} {
 		if tag == "" {
 			continue

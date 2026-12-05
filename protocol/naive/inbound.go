@@ -257,3 +257,8 @@ func rejectHTTP(writer http.ResponseWriter, statusCode int) {
 	}
 	conn.Close()
 }
+
+// SourceFromHeaders: the source of a request is its X-Forwarded-For's (sHttp.SourceAddress).
+func (n *Inbound) SourceFromHeaders() bool {
+	return true
+}

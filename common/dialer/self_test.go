@@ -293,6 +293,16 @@ func TestSelfInbounds(t *testing.T) {
 	for _, source := range []string{"", "192.0.2.7", selfLAN4, "2001:db8::7", "::ffff:192.0.2.7", "0.0.0.0", "::"} {
 		require.Equal(t, "shared", d.inbound(selfContext("shared", source)), source)
 	}
+	// an inbound that lets its client say its source (X-Forwarded-For): the address on the wire is the one asked
+	peered := func(source, peer string) context.Context {
+		metadata := &adapter.InboundContext{Inbound: "shared", Source: M.SocksaddrFrom(netip.MustParseAddr(source), 40000)}
+		metadata.Peer = M.SocksaddrFrom(netip.MustParseAddr(peer), 40001)
+		return adapter.WithContext(context.Background(), metadata)
+	}
+	require.Equal(t, "shared", d.inbound(peered("127.0.0.1", "192.0.2.7")))
+	require.Equal(t, "shared", d.inbound(peered("127.0.0.1", selfLAN4)))
+	require.Empty(t, d.inbound(peered("192.0.2.7", "127.0.0.1")))
+	require.Empty(t, d.inbound(peered("192.0.2.7", "::1")))
 	// handed over by a detour: the inbound it came in by still counts
 	detoured := adapter.WithContext(context.Background(), &adapter.InboundContext{Inbound: "other", LastInbound: "forward"})
 	require.Equal(t, "forward", d.inbound(detoured))

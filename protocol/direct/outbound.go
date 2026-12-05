@@ -46,15 +46,16 @@ type parallelResolveDialer interface {
 
 type Outbound struct {
 	outbound.Adapter
-	ctx            context.Context
-	logger         logger.ContextLogger
-	network        adapter.NetworkManager
-	dialer         parallelResolveDialer
-	domainStrategy C.DomainStrategy
-	isEmpty        bool
-	myAddresses    common.TypedValue[[]netip.Prefix]
-	icmpPort       *ping.Port
-	refuseSelf     []string
+	ctx              context.Context
+	logger           logger.ContextLogger
+	network          adapter.NetworkManager
+	dialer           parallelResolveDialer
+	domainStrategy   C.DomainStrategy
+	isEmpty          bool
+	myAddresses      common.TypedValue[[]netip.Prefix]
+	icmpPort         *ping.Port
+	refuseSelf       []string
+	refuseSelfRemote []string
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.DirectOutboundOptions) (adapter.Outbound, error) {
@@ -86,7 +87,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			reflect.DeepEqual(options.DialerOptions, option.DialerOptions{
 				AbstractDialerOptions: option.AbstractDialerOptions{UDPFragmentDefault: true},
 			}),
-		refuseSelf: append(append([]string(nil), refuseSelf.Inbounds...), refuseSelf.RemoteInbounds...),
+		refuseSelfRemote: append([]string(nil), refuseSelf.RemoteInbounds...),
+		refuseSelf:       append(append([]string(nil), refuseSelf.Inbounds...), refuseSelf.RemoteInbounds...),
 	}
 	//nolint:staticcheck
 	if options.ProxyProtocol != 0 {
@@ -112,6 +114,14 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			for _, tag := range h.refuseSelf {
 				if _, loaded := inbounds.Get(tag); !loaded {
 					return E.New("refuse_self: inbound not found: ", tag)
+				}
+			}
+			// the remote variant tells a client by its source address: one an inbound takes from the client's
+			// headers (X-Forwarded-For: 127.0.0.1) is no proof of where it is
+			for _, tag := range h.refuseSelfRemote {
+				inbound, _ := inbounds.Get(tag)
+				if headers, isHeaders := inbound.(adapter.SourceFromHeaders); isHeaders && headers.SourceFromHeaders() {
+					return E.New("refuse_self_remote_inbounds: inbound/", tag, " takes its clients' source addresses from their headers, which they write: list it in refuse_self_inbounds")
 				}
 			}
 		}
