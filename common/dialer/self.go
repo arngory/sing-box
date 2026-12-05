@@ -147,15 +147,14 @@ func (d *selfDialer) refuse(address netip.Addr) string {
 				return selfMachine
 			}
 			prefix = netip.PrefixFrom(own, prefix.Bits()).Masked()
-			if bare.Is4() && own.Is4() && prefix.Bits() <= 30 {
-				if loopback && prefix.Contains(bare) {
-					return selfMachine
-				}
-				if prefix.Contains(bare) && (bare == prefix.Addr() || bare == lastAddress(prefix)) {
-					return selfBroadcast
-				}
-			} else if loopback && bare.Is6() && own.Is6() && prefix.Contains(bare) {
+			// a loopback interface's prefix is this machine's whole, of any length (a /31 or /32 alias too)
+			if loopback && prefix.Contains(bare) {
 				return selfMachine
+			}
+			// a /31 or /32 has no network or broadcast address: both of a /31 are hosts
+			if bare.Is4() && own.Is4() && prefix.Bits() <= 30 && prefix.Contains(bare) &&
+				(bare == prefix.Addr() || bare == lastAddress(prefix)) {
+				return selfBroadcast
 			}
 		}
 	}
