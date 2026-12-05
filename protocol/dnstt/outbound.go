@@ -28,7 +28,10 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.DNSTTOutboundOptions](registry, C.TypeDNSTT, NewOutbound)
 }
 
-var _ adapter.Outbound = (*Outbound)(nil)
+var (
+	_ adapter.Outbound  = (*Outbound)(nil)
+	_ adapter.Lifecycle = (*Outbound)(nil)
+)
 
 // Outbound opens a dnstt stream for every TCP connection. The dnstt server decides
 // where streams go, so the destination is not sent: put the real proxy protocol of
@@ -119,6 +122,15 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	return nil, E.New("dnstt: UDP is not supported")
+}
+
+// Start puts Close in the core's scope: the outbound manager closes only what an outbound's Start registered there, so
+// without it the client and its session outlived the core.
+func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage == adapter.StartStateInitialize {
+		scope.Add(h.Close)
+	}
+	return nil
 }
 
 func (h *Outbound) Close() error {
