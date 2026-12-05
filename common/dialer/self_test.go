@@ -484,3 +484,18 @@ func TestSelfOptions(t *testing.T) {
 	d, under := selfTest([]string{"in"}, nil)
 	require.Same(t, under, d.Upstream().(*selfUnder))
 }
+
+// A loopback interface's prefix is this machine's at any length: both addresses of a /31 alias on lo.
+func TestSelfLoopbackPointToPoint(t *testing.T) {
+	t.Parallel()
+	d, _ := selfTest([]string{"in"}, nil)
+	d.interfaces = func() []control.Interface {
+		return []control.Interface{{Name: "lo", Flags: net.FlagLoopback, Addresses: []netip.Prefix{
+			netip.MustParsePrefix("127.0.0.1/8"), netip.MustParsePrefix("10.77.0.0/31"), netip.MustParsePrefix("fd00:77::/127"),
+		}}}
+	}
+	for _, address := range []string{"10.77.0.0", "10.77.0.1", "fd00:77::", "fd00:77::1"} {
+		require.Equal(t, selfMachine, d.refuse(netip.MustParseAddr(address)), address)
+	}
+	require.Empty(t, d.refuse(netip.MustParseAddr("10.77.0.2")))
+}
