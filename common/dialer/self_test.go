@@ -696,3 +696,41 @@ func TestSelfVerdicts(t *testing.T) {
 	require.Empty(t, socket.taken())
 	require.Equal(t, 2, asked[own])
 }
+
+// A verdict asked against the interfaces of before a change is not kept under the interfaces of after it. While
+// the first question is on its way the interfaces change and another datagram of the association is asked (which
+// moves the association to the new interfaces): the old answer is used for its datagram and asked again for the next.
+func TestSelfVerdictsChange(t *testing.T) {
+	t.Parallel()
+	d, under := selfTest([]string{"in"}, nil)
+	var (
+		access sync.Mutex
+		asked  = make(map[netip.Addr]int)
+		conn   net.PacketConn
+	)
+	slow := netip.MustParseAddr("198.18.0.9")
+	other := netip.MustParseAddr("198.18.0.10")
+	d.reaches = func(address netip.Addr) bool {
+		access.Lock()
+		asked[address]++
+		first := address == slow && asked[address] == 1
+		access.Unlock()
+		if first {
+			d.generation.Add(1)
+			_, err := conn.WriteTo([]byte("ping"), net.UDPAddrFromAddrPort(netip.AddrPortFrom(other, 53)))
+			require.NoError(t, err)
+		}
+		return false
+	}
+	var err error
+	conn, err = d.ListenPacket(selfContext("in", "192.0.2.7"), M.ParseSocksaddrHostPort("198.51.100.1", 53))
+	require.NoError(t, err)
+	socket := under.packets[len(under.packets)-1]
+	for range 3 {
+		_, err = conn.WriteTo([]byte("ping"), net.UDPAddrFromAddrPort(netip.AddrPortFrom(slow, 53)))
+		require.NoError(t, err)
+	}
+	require.Len(t, socket.taken(), 4)
+	// asked again after the change (the first verdict was not kept), then kept
+	require.Equal(t, 2, asked[slow])
+}

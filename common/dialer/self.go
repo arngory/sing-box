@@ -424,6 +424,8 @@ func (c *selfPacketConn) drop(destination M.Socksaddr) bool {
 	var (
 		refused bool
 		reason  string
+		// the network the verdict is asked against
+		seen = c.seen
 	)
 	element, known := c.asked[address]
 	if known {
@@ -435,7 +437,9 @@ func (c *selfPacketConn) drop(destination M.Socksaddr) bool {
 		reason = c.dialer.refuse(address)
 		refused = reason != ""
 		c.access.Lock()
-		if _, again := c.asked[address]; !again {
+		// a verdict of the interfaces of before a change is used for this datagram and not kept
+		_, again := c.asked[address]
+		if !again && c.dialer.generation.Load() == seen && c.seen == seen {
 			c.asked[address] = c.order.PushFront(selfVerdict{address, refused})
 			for c.order.Len() > selfAsked {
 				oldest := c.order.Back()
