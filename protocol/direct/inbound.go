@@ -212,8 +212,12 @@ func (i *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	metadata.InboundDetour = i.listener.ListenOptions().Detour
 	//nolint:staticcheck
 	metadata.Source = source
-	// the association's first packet is what the UDP listener accepted: the wire's address (refuse_self_remote_inbounds)
-	metadata.Peer = source
+	// A datagram's source address proves nothing (it can be forged): where the listener is bound to loopback every
+	// datagram came from this machine, and the first one's source is the wire's address (refuse_self_remote_inbounds);
+	// bound to anything else, no Peer is known and the client counts as a remote one
+	if i.listener.UDPAddr().Addr.Unmap().IsLoopback() {
+		metadata.Peer = source
+	}
 	destination = i.listener.UDPAddr()
 	switch i.overrideOption {
 	case 1:

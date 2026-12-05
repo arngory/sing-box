@@ -51,7 +51,10 @@ type _DirectOutboundOptions struct {
 	// The remote variant tells a client by the address its connection came from on the wire, as the TCP
 	// listener accepted it for the first hop (InboundContext.Peer, kept through detours), never by the Source an
 	// inbound takes from the client's headers (X-Forwarded-For). A connection of no such address (an inbound the
-	// TCP listener did not accept it for: QUIC, a datagram, a TUN, naive) is a remote one
+	// TCP listener did not accept it for: QUIC, a datagram, a TUN, naive) is a remote one; so is a datagram of a
+	// direct inbound's UDP association unless its listener is bound to a loopback address (whose datagrams all
+	// come from this machine): a source address can be forged, so a loopback client of a 0.0.0.0 listener is
+	// a remote one too
 	// An inbound or endpoint that is not in the configuration fails the start. Not with netns
 	RefuseSelfInbounds       badoption.Listable[string] `json:"refuse_self_inbounds,omitempty"`
 	RefuseSelfRemoteInbounds badoption.Listable[string] `json:"refuse_self_remote_inbounds,omitempty"`

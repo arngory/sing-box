@@ -578,34 +578,39 @@ func TestOutboundRefuseSelfSocksUDP(t *testing.T) {
 	require.False(t, associate(servers.network.String()), "a client on a network's address")
 }
 
-// A UDP inbound's association is its first datagram's source, which the UDP listener accepted: a loopback client's
-// datagram to this machine is let, a client's of a network's address is refused.
+// A UDP inbound's datagram says nothing by its source address (it can be forged): the listener's bound address does.
+// Bound to loopback, every datagram is this machine's and a loopback client's is let; bound to 0.0.0.0, a loopback
+// client's is a remote one's too, and so is a client of a network's address.
 func TestOutboundRefuseSelfUDPInbound(t *testing.T) {
 	servers := startSelfServers(t)
 	if !servers.network.IsValid() {
 		t.Skip("no address of a network on this machine: no client of its own that is not on loopback")
 	}
-	port := selfFreePort(t)
-	_, _, err := selfCoreWith(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_remote_inbounds": ["udpin"]}`,
-		`{"type": "direct", "tag": "udpin", "network": "udp", "listen": "0.0.0.0", "listen_port": `+strconv.Itoa(port)+
-			`, "override_address": "127.0.0.1", "override_port": `+strconv.Itoa(int(servers.udp))+`},`)
-	require.NoError(t, err)
-	send := func(host string) bool {
-		client, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(host)})
+	for _, listen := range []string{"127.0.0.1", "0.0.0.0"} {
+		port := selfFreePort(t)
+		_, _, err := selfCoreWith(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_remote_inbounds": ["udpin"]}`,
+			`{"type": "direct", "tag": "udpin", "network": "udp", "listen": "`+listen+`", "listen_port": `+strconv.Itoa(port)+
+				`, "override_address": "127.0.0.1", "override_port": `+strconv.Itoa(int(servers.udp))+`},`)
 		require.NoError(t, err)
-		defer client.Close()
-		for len(servers.packets) > 0 {
-			<-servers.packets
-		}
-		for range 3 {
-			_, err = client.WriteToUDP([]byte("ping"), &net.UDPAddr{IP: net.ParseIP(host), Port: port})
+		send := func(from, to string) bool {
+			client, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(from)})
 			require.NoError(t, err)
-			if servers.arrived(300 * time.Millisecond) {
-				return true
+			defer client.Close()
+			for len(servers.packets) > 0 {
+				<-servers.packets
 			}
+			for range 3 {
+				_, err = client.WriteToUDP([]byte("ping"), &net.UDPAddr{IP: net.ParseIP(to), Port: port})
+				require.NoError(t, err)
+				if servers.arrived(300 * time.Millisecond) {
+					return true
+				}
+			}
+			return false
 		}
-		return false
+		require.Equal(t, listen == "127.0.0.1", send("127.0.0.1", "127.0.0.1"), "a loopback client of a listener on %s", listen)
+		if listen == "0.0.0.0" {
+			require.False(t, send(servers.network.String(), servers.network.String()), "a client on a network's address")
+		}
 	}
-	require.True(t, send("127.0.0.1"), "a loopback client")
-	require.False(t, send(servers.network.String()), "a client on a network's address")
 }
