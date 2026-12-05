@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sagernet/cronet-go"
 	_ "github.com/sagernet/cronet-go/all"
@@ -537,6 +538,11 @@ func (h *Outbound) dialStream(ctx context.Context, destination M.Socksaddr) (net
 	if err != nil {
 		h.releaseStream(keepSession)
 		return nil, err
+	}
+	// neko: the library's stream sits under its padding and its count of connections; one without the linger (an
+	// older library) has none, as before
+	if lingering, canLinger := upstreamOf[interface{ SetHalfCloseLinger(time.Duration) }](conn); canLinger {
+		lingering.SetHalfCloseLinger(halfCloseLinger)
 	}
 	return &streamConn{NaiveConn: conn, onClose: func() { h.releaseStream(keepSession) }}, nil
 }
