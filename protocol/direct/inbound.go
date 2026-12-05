@@ -4,16 +4,20 @@ import (
 	"context"
 	"net"
 	"os"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/common/listener"
+	"github.com/sagernet/sing-box/common/process"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
+	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/udpnat2"
@@ -32,6 +36,10 @@ type Inbound struct {
 	udpNat              *udpnat.Service
 	overrideOption      int
 	overrideDestination M.Socksaddr
+	// owners (Niko, owner_user_id): the local users whose TCP connections the inbound takes; none: anyone's
+	owners []uint32
+	// refusedAt: when a refusal was last written to the log as a warning, in nanoseconds
+	refusedAt atomic.Int64
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.DirectInboundOptions) (adapter.Inbound, error) {
@@ -52,6 +60,21 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		inbound.overrideOption = 3
 		inbound.overrideDestination = M.Socksaddr{Port: options.OverridePort}
 	}
+	if len(options.OwnerUserID) > 0 {
+		if !process.TCPOwnerSupported {
+			return nil, E.New("owner_user_id is only supported on Linux")
+		}
+		// said here, so that no config has a UDP listener someone believes to be its owner's
+		if slices.Contains(options.Network.Build(), N.NetworkUDP) {
+			return nil, E.New("owner_user_id is for a TCP inbound alone (network: tcp): nothing tells whose a UDP datagram is, any local user can send one")
+		}
+		// the kernel is asked about the sockets of the namespace this process is in: a listener in another one
+		// would be answered about the wrong sockets
+		if options.NetNs != "" {
+			return nil, E.New("owner_user_id is not for a listener in another network namespace (netns): the sockets are looked up in this one")
+		}
+		inbound.owners = options.OwnerUserID
+	}
 	var udpTimeout time.Duration
 	if options.UDPTimeout != 0 {
 		udpTimeout = time.Duration(options.UDPTimeout)
@@ -59,12 +82,18 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		udpTimeout = C.UDPTimeout
 	}
 	inbound.udpNat = udpnat.New(inbound, inbound.preparePacketConnection, udpTimeout, false)
+	// what the listener accepts of an inbound with owners comes in by ownedAccept; NewConnection is everyone
+	// else's way in, and refuses there
+	var accepted adapter.ConnectionHandler = inbound
+	if len(inbound.owners) > 0 {
+		accepted = (*ownedAccept)(inbound)
+	}
 	inbound.listener = listener.New(listener.Options{
 		Context:           ctx,
 		Logger:            logger,
 		Network:           options.Network.Build(),
 		Listen:            options.ListenOptions,
-		ConnectionHandler: inbound,
+		ConnectionHandler: accepted,
 		PacketHandler:     inbound,
 	})
 	return inbound, nil
@@ -94,7 +123,63 @@ func (i *Inbound) NewPacketBatch(buffers []*buf.Buffer, sources []M.Socksaddr) {
 	i.udpNat.NewPacketBatch(buffers, sources, i.listener.UDPAddr(), nil)
 }
 
+// ownedAccept (Niko, owner_user_id) is the inbound as its own TCP listener sees it: the one way in for a connection
+// of an inbound with owners. The listener hands over what it accepted, as it accepted it, and the owner is looked up
+// by that socket's own addresses; a connection that comes any other way (another inbound's detour, whoever calls
+// NewConnection) has addresses nobody vouches for, and Inbound.NewConnection refuses it.
+type ownedAccept Inbound
+
+func (a *ownedAccept) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	i := (*Inbound)(a)
+	err := i.refused(conn, metadata)
+	if err != nil {
+		i.refuse(ctx, conn, onClose, err)
+		return
+	}
+	i.newConnection(ctx, conn, metadata, onClose)
+}
+
+// refused (Niko, owner_user_id): why a connection the listener accepted is not taken: it is no TCP socket of the
+// listener's, or the socket it came out of, found by the connection's own addresses, is not one of the inbound's
+// users', or is not found (process.TCPOwner).
+func (i *Inbound) refused(conn net.Conn, metadata adapter.InboundContext) error {
+	if _, accepted := conn.(*net.TCPConn); !accepted || metadata.LastInbound != "" {
+		return E.New("not a connection this inbound's listener accepted")
+	}
+	source := M.AddrPortFromNet(conn.RemoteAddr())
+	uid, err := process.TCPOwner(source, M.AddrPortFromNet(conn.LocalAddr()))
+	if err != nil {
+		return E.Cause(err, "find the user of ", source)
+	}
+	if !slices.Contains(i.owners, uid) {
+		return E.New("the user ", uid, " of ", source, " is not this inbound's")
+	}
+	return nil
+}
+
+// refuse closes a refused connection and says so: a warning once a second, so that whoever is refused cannot fill
+// the log.
+func (i *Inbound) refuse(ctx context.Context, conn net.Conn, onClose N.CloseHandlerFunc, err error) {
+	now := time.Now().UnixNano()
+	last := i.refusedAt.Load()
+	if now-last >= int64(time.Second) && i.refusedAt.CompareAndSwap(last, now) {
+		i.logger.WarnContext(ctx, "refused a connection: ", err)
+	} else {
+		i.logger.DebugContext(ctx, "refused a connection: ", err)
+	}
+	N.CloseOnHandshakeFailure(conn, onClose, err)
+}
+
 func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	if len(i.owners) > 0 {
+		// not the listener's: a detour from another inbound, an injected connection
+		i.refuse(ctx, conn, onClose, E.New("an inbound with owner_user_id takes only what its own listener accepts"))
+		return
+	}
+	i.newConnection(ctx, conn, metadata, onClose)
+}
+
+func (i *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = i.Tag()
 	metadata.InboundType = i.Type()
 	destination := metadata.OriginDestination

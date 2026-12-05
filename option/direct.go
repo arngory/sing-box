@@ -12,6 +12,12 @@ type DirectInboundOptions struct {
 	Network         NetworkList `json:"network,omitempty"`
 	OverrideAddress string      `json:"override_address,omitempty"`
 	OverridePort    uint16      `json:"override_port,omitempty"`
+	// OwnerUserID (Niko): the local users whose TCP connections the inbound takes, by the socket a connection came
+	// out of (process.TCPOwner); anyone else's, and one whose socket is not found, is closed before it is routed.
+	// Only what the inbound's own listener accepted is taken: a connection another inbound's detour brings is
+	// refused. Linux only; an inbound of TCP alone (network: tcp), since nothing tells whose a datagram is, and a
+	// listener of this network namespace (no netns), since the sockets are looked up here: else it is not built
+	OwnerUserID []uint32 `json:"owner_user_id,omitempty"`
 }
 
 type _DirectOutboundOptions struct {
