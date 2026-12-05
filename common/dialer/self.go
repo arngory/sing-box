@@ -5,7 +5,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -151,7 +150,13 @@ func (d *selfDialer) refuse(address netip.Addr) string {
 	if bare.Is4() && bare == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
 		return selfBroadcast
 	}
-	for _, networkInterface := range d.interfaces() {
+	interfaces := d.interfaces()
+	// the link a zone names, as the socket layer reads it: 0 is none (an empty zone, an unknown name, a word)
+	var link int
+	if bare.Is6() {
+		link = zoneIndex(address.Zone(), interfaces)
+	}
+	for _, networkInterface := range interfaces {
 		loopback := networkInterface.Flags&net.FlagLoopback != 0
 		for _, prefix := range networkInterface.Addresses {
 			own := prefix.Addr().Unmap().WithZone("")
@@ -162,7 +167,7 @@ func (d *selfDialer) refuse(address netip.Addr) string {
 			// a loopback interface's prefix is this machine's whole, of any length (a /31 or /32 alias too); a
 			// link-scoped one (macOS: lo0 has fe80::1/64) only on that interface's own link, as zones are stripped
 			// (the zone is the interface's name or its index, as a dialer takes both; none says no link: refused as lo's)
-			if loopback && prefix.Contains(bare) && (!own.Is6() || !own.IsLinkLocalUnicast() || zoneIs(address.Zone(), networkInterface)) {
+			if loopback && prefix.Contains(bare) && (!own.Is6() || !own.IsLinkLocalUnicast() || link == 0 || link == networkInterface.Index) {
 				return selfMachine
 			}
 			if own.Is6() && !own.Is4In6() && prefix.Bits() <= 126 && bare == prefix.Addr() {
@@ -175,7 +180,7 @@ func (d *selfDialer) refuse(address netip.Addr) string {
 			}
 		}
 	}
-	if isLinkScoped(address) && address.Zone() == "" {
+	if isLinkScoped(address) && link == 0 {
 		return selfLinkLocal
 	}
 	if d.reaches(address) {
@@ -184,10 +189,30 @@ func (d *selfDialer) refuse(address netip.Addr) string {
 	return ""
 }
 
-// zoneIs: a zone names an interface by its name or its index (a connect takes "lo0" and "1" alike); none, which is
-// ambiguous, counts as the interface asked about, so that what is refused is never let by a guess of the kernel's.
-func zoneIs(zone string, networkInterface control.Interface) bool {
-	return zone == "" || zone == networkInterface.Name || zone == strconv.Itoa(networkInterface.Index)
+// zoneIndex reads a zone as a connect does (net's zoneCache.index): an interface's name, from the list given and else
+// from the system; else the decimal digits it starts with, leading zeros and a rest after them allowed ("01", "1x"),
+// at most 1<<30; else 0, which is no link. A zone that names no link is as ambiguous as none: the kernel may pick
+// the loopback's, so what is refused for a loopback's link is refused for it.
+func zoneIndex(zone string, interfaces []control.Interface) int {
+	if zone == "" {
+		return 0
+	}
+	for _, networkInterface := range interfaces {
+		if networkInterface.Name == zone {
+			return networkInterface.Index
+		}
+	}
+	if networkInterface, err := net.InterfaceByName(zone); err == nil {
+		return networkInterface.Index
+	}
+	var index int
+	for i := 0; i < len(zone) && '0' <= zone[i] && zone[i] <= '9'; i++ {
+		index = index*10 + int(zone[i]-'0')
+		if index >= 1<<30 {
+			return 1 << 30
+		}
+	}
+	return index
 }
 
 // lastAddress is the broadcast address of an IPv4 prefix.

@@ -154,10 +154,10 @@ func selfTest(inbounds, remote []string) (*selfDialer, *selfUnder) {
 	d := newSelfDialer(context.Background(), under, RefuseSelf{Inbounds: inbounds, RemoteInbounds: remote})
 	d.interfaces = func() []control.Interface {
 		return []control.Interface{
-			{Name: "lo", Flags: net.FlagLoopback, Addresses: []netip.Prefix{
+			{Name: "lo", Index: 1, Flags: net.FlagLoopback, Addresses: []netip.Prefix{
 				netip.MustParsePrefix("127.0.0.1/8"), netip.MustParsePrefix("::1/128"), netip.MustParsePrefix("10.99.0.1/16"),
 			}},
-			{Name: "eth0", Addresses: []netip.Prefix{
+			{Name: "eth0", Index: 2, Addresses: []netip.Prefix{
 				netip.MustParsePrefix(selfLAN4 + "/24"), netip.MustParsePrefix(selfLAN6 + "/64"), netip.MustParsePrefix(selfLink + "/64"),
 			}},
 		}
@@ -490,7 +490,7 @@ func TestSelfLoopbackPointToPoint(t *testing.T) {
 	t.Parallel()
 	d, _ := selfTest([]string{"in"}, nil)
 	d.interfaces = func() []control.Interface {
-		return []control.Interface{{Name: "lo", Flags: net.FlagLoopback, Addresses: []netip.Prefix{
+		return []control.Interface{{Name: "lo", Index: 1, Flags: net.FlagLoopback, Addresses: []netip.Prefix{
 			netip.MustParsePrefix("127.0.0.1/8"), netip.MustParsePrefix("10.77.0.0/31"), netip.MustParsePrefix("fd00:77::/127"),
 		}}}
 	}
@@ -535,15 +535,28 @@ func TestSelfLoopbackLinkLocal(t *testing.T) {
 				netip.MustParsePrefix("127.0.0.1/8"), netip.MustParsePrefix("fe80::1/64"),
 			}},
 			{Name: "en0", Index: 4},
+			{Name: "en1", Index: 5},
 		}
 	}
-	// the exact address, lo0 by name or by index, and no zone (ambiguous: the kernel may pick lo0's)
-	for _, address := range []string{"fe80::1", "fe80::1%en0", "fe80::2%lo0", "fe80::2%1", "fe80::2"} {
+	// the exact address, lo0 by name or by index (leading zeros, a rest after the digits: the socket layer reads the
+	// digits it starts with), and what names no link, which is ambiguous: none, an unknown name, a word
+	for _, address := range []string{
+		"fe80::1", "fe80::1%en0", "fe80::2%lo0", "fe80::2%1", "fe80::2%01", "fe80::2%001", "fe80::2%1x",
+		"fe80::2", "fe80::2%bogus", "fe80::2%0", "fe80::2%00", "fe80::2%x1",
+	} {
 		require.Equal(t, selfMachine, d.refuse(netip.MustParseAddr(address)), address)
 	}
-	for _, address := range []string{"fe80::2%en0", "fe80::abcd%en1", "fe80::2%4", "fe80::2%7"} {
+	for _, address := range []string{"fe80::2%en0", "fe80::2%en1", "fe80::2%4", "fe80::2%04", "fe80::2%0005", "fe80::2%7", "fe80::2%4x"} {
 		require.Empty(t, d.refuse(netip.MustParseAddr(address)), address)
 	}
+	// another link's address with a zone that names no link is no link's: refused as a link-local address
+	d.interfaces = func() []control.Interface {
+		return []control.Interface{{Name: "en0", Index: 4}}
+	}
+	require.Equal(t, selfLinkLocal, d.refuse(netip.MustParseAddr("fe80::2%bogus")))
+	require.Equal(t, selfLinkLocal, d.refuse(netip.MustParseAddr("fe80::2%00")))
+	require.Empty(t, d.refuse(netip.MustParseAddr("fe80::2%en0")))
+	require.Empty(t, d.refuse(netip.MustParseAddr("fe80::2%04")))
 }
 
 // A datagram with no valid address is dropped, not let through: a net.UDPAddr of a nil IP is the unspecified
