@@ -5,6 +5,7 @@ import (
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/common/json/badoption"
 )
 
 type DirectInboundOptions struct {
@@ -30,6 +31,20 @@ type _DirectOutboundOptions struct {
 	OverridePort uint16 `json:"override_port,omitempty" schema:"omit"`
 	// Deprecated: removed
 	ProxyProtocol uint8 `json:"proxy_protocol,omitempty" schema:"omit"`
+	// RefuseSelfInbounds, RefuseSelfRemoteInbounds (Niko): the inbounds whose connections this outbound does not
+	// take to this machine itself. Of the first every connection; of the second the ones whose client is not on
+	// loopback (a proxy port open to a network, whose own machine's programs go on reaching their local services
+	// through it). This machine is loopback (127.0.0.0/8, ::1), the unspecified address (0.0.0.0, ::), their
+	// IPv4-mapped forms, any address of its interfaces and any address the kernel reaches from itself; with them
+	// a link-local address that names no interface. The check is the dialer's, on the address a socket is about
+	// to be opened to: one the client gave, one a route's resolve handed over, one the outbound's own lookup of a
+	// name returned, and for a packet socket the destination of every datagram. Of a name's addresses the ones
+	// that are this machine are left out and the rest dialed; with none left the connection is refused. An
+	// inbound counts by the tag a connection came in with, and by the one that handed it over with a detour;
+	// what another outbound dials through this one as its detour for such a connection is checked the same.
+	// An inbound or endpoint that is not in the configuration fails the start. Not with netns
+	RefuseSelfInbounds       badoption.Listable[string] `json:"refuse_self_inbounds,omitempty"`
+	RefuseSelfRemoteInbounds badoption.Listable[string] `json:"refuse_self_remote_inbounds,omitempty"`
 }
 
 type DirectOutboundOptions _DirectOutboundOptions

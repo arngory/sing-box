@@ -54,6 +54,7 @@ type Outbound struct {
 	isEmpty        bool
 	myAddresses    common.TypedValue[[]netip.Prefix]
 	icmpPort       *ping.Port
+	refuseSelf     []string
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.DirectOutboundOptions) (adapter.Outbound, error) {
@@ -61,11 +62,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.Detour != "" {
 		return nil, E.New("`detour` is not supported in direct context")
 	}
+	refuseSelf := dialer.RefuseSelf{Inbounds: options.RefuseSelfInbounds, RemoteInbounds: options.RefuseSelfRemoteInbounds, Logger: logger}
 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
 		Context:        ctx,
 		Options:        options.DialerOptions,
 		RemoteIsDomain: true,
 		DirectOutbound: true,
+		RefuseSelf:     refuseSelf,
 	})
 	if err != nil {
 		return nil, err
@@ -81,6 +84,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		isEmpty: reflect.DeepEqual(options.DialerOptions, option.DialerOptions{
 			AbstractDialerOptions: option.AbstractDialerOptions{UDPFragmentDefault: true},
 		}),
+		refuseSelf: append(append([]string(nil), refuseSelf.Inbounds...), refuseSelf.RemoteInbounds...),
 	}
 	//nolint:staticcheck
 	if options.ProxyProtocol != 0 {
@@ -100,6 +104,14 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	case adapter.StartStateInitialize:
 		if h.icmpPort != nil {
 			scope.Add(h.icmpPort.Close)
+		}
+		// a tag that names nothing would refuse nothing, and say nothing
+		if inbounds := service.FromContext[adapter.InboundManager](h.ctx); inbounds != nil {
+			for _, tag := range h.refuseSelf {
+				if _, loaded := inbounds.Get(tag); !loaded {
+					return E.New("refuse_self: inbound not found: ", tag)
+				}
+			}
 		}
 	case adapter.StartStatePostStart, adapter.StartStateStarted:
 		if len(h.myAddresses.Load()) == 0 {

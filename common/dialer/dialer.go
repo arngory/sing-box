@@ -26,6 +26,8 @@ type Options struct {
 	DisableEmptyDirectCheck bool
 	DirectOutbound          bool
 	DefaultOutbound         bool
+	// RefuseSelf (Niko): see self.go. For a dialer with sockets of its own: with a detour it is not built
+	RefuseSelf RefuseSelf
 }
 
 // TODO: merge with NewWithOptions
@@ -44,6 +46,9 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 		err    error
 	)
 	hasDetour := dialOptions.Detour != "" || options.DefaultOutbound
+	if hasDetour && !options.RefuseSelf.Empty() {
+		return nil, E.New("refuse_self is for a dialer of its own sockets, not for one with a detour")
+	}
 	if dialOptions.Detour != "" {
 		outboundManager := service.FromContext[adapter.OutboundManager](options.Context)
 		if outboundManager == nil {
@@ -57,9 +62,16 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 		}
 		dialer = NewDefaultOutboundDetour(outboundManager)
 	} else {
-		dialer, err = NewDefault(options.Context, dialOptions)
+		defaultDialer, err := NewDefault(options.Context, dialOptions)
 		if err != nil {
 			return nil, err
+		}
+		dialer = defaultDialer
+		if !options.RefuseSelf.Empty() {
+			if dialOptions.NetNs != "" {
+				return nil, E.New("refuse_self is not for a dialer in another network namespace (netns), whose addresses are not this one's")
+			}
+			dialer = newSelfDialer(options.Context, defaultDialer, options.RefuseSelf)
 		}
 	}
 	if options.RemoteIsDomain && (!hasDetour || options.ResolverOnDetour || dialOptions.DomainResolver != nil && dialOptions.DomainResolver.Server != "") {
