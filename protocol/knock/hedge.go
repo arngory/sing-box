@@ -31,6 +31,17 @@ import (
 
 // hedgeDelay: a dial after a knock that has not connected this long knocks over the next carrier beside it. A knock
 // that arrived opens the access within milliseconds, and the SYN after it is answered within a round trip.
+// clockEpoch anchors the nanosecond counts the atomics below keep (monoNow): they are read back as times with a
+// monotonic reading (fromMono), so they order against time.Now() as it does. A UnixNano count has only the wall
+// clock, which on Windows ticks every 15.6 ms: a re-knock and the packet it sent shared a reading, and the packet
+// looked no later than the re-knock. Nothing of these is persisted; the carrier memory keeps wall times.
+var clockEpoch = time.Now()
+
+// monoNow is the time since clockEpoch in nanoseconds, at least 1 (0 means unset).
+func monoNow() int64 { return max(int64(time.Since(clockEpoch)), 1) }
+
+func fromMono(n int64) time.Time { return clockEpoch.Add(time.Duration(n)) }
+
 const hedgeDelay = 1500 * time.Millisecond
 
 // carrierMemoryAge: a carrier kept longer than this is forgotten, and the first one is tried again (UDP may have
@@ -343,7 +354,7 @@ type answerHook struct {
 	// closed on the first answer or when the flow closes: the flow's hedges stop (hedgeFlow)
 	stop     chan struct{}
 	stopOnce sync.Once
-	// the flow's first and last writes (UnixNano): its hedges count from the first, an answer is to a write before it
+	// the flow's first and last writes (monoNow): its hedges count from the first, an answer is to a write before it
 	firstWrite, lastWrite atomic.Int64
 	written               chan struct{}
 	// a hedged flow's last datagram, sent once more after each hedge's knock (replay), by send; replayed is the
@@ -364,7 +375,7 @@ func (h *answerHook) wrote(p []byte, addr net.Addr) {
 	if h == nil || h.done.Load() {
 		return
 	}
-	now := time.Now().UnixNano()
+	now := monoNow()
 	h.lastWrite.Store(now)
 	h.replayed.Store(-1)
 	if h.hedged.Load() {
@@ -394,7 +405,7 @@ func (h *answerHook) replay(carrier Carrier, credit bool) bool {
 	if packet == nil {
 		return false
 	}
-	now := time.Now().UnixNano()
+	now := monoNow()
 	for {
 		mask := h.replays.Load()
 		if h.replays.CompareAndSwap(mask, mask|1<<carrier) {
@@ -407,7 +418,7 @@ func (h *answerHook) replay(carrier Carrier, credit bool) bool {
 	} else {
 		h.replayed.Store(-1)
 	}
-	h.lastWrite.Store(time.Now().UnixNano())
+	h.lastWrite.Store(monoNow())
 	h.send(packet, addr)
 	return true
 }
@@ -449,7 +460,7 @@ func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bo
 		// or a failed dial within seconds, a wrong bare TCP would be kept a day), else the last packet before it
 		at := time.Now()
 		if last := hook.lastWrite.Load(); last != 0 {
-			at = time.Unix(0, last)
+			at = fromMono(last)
 		}
 		var carrier Carrier
 		ok := false
@@ -458,7 +469,7 @@ func (o *Outbound) answerFor(ctx context.Context, destination M.Socksaddr, v2 bo
 			// credited if no replay went after it (one that went and was not answered says it did not open: a
 			// ClientHello cut after the TCP handshake leaves locally all the same)
 			carrier, ok = Carrier(replayed), true
-			replayAt := time.Unix(0, hook.replayAt.Load()).Add(-minSettle)
+			replayAt := fromMono(hook.replayAt.Load()).Add(-minSettle)
 			if earlier, found := o.earliestSettled(destination, since, replayAt, generation, from, hook.replays.Load()); found &&
 				slices.Index(o.carriers, earlier) < slices.Index(o.carriers, carrier) {
 				carrier = earlier
@@ -505,7 +516,7 @@ func (o *Outbound) hedgeFlow(ctx context.Context, destination M.Socksaddr, curre
 		case <-o.ctx.Done():
 			return
 		}
-		base := time.Unix(0, hook.firstWrite.Load())
+		base := fromMono(hook.firstWrite.Load())
 		fresh := base
 		if !knockedAt.IsZero() && knockedAt.Before(base) {
 			fresh = knockedAt
@@ -585,7 +596,9 @@ func (o *Outbound) wroteSince(destination M.Socksaddr, carrier Carrier, since ti
 	t := o.target(destination.AddrString())
 	t.access.Lock()
 	defer t.access.Unlock()
-	return t.wroteGeneration[carrier] == generation && t.wrote[carrier].After(since)
+	// not After: a write at the very reading of since (a coarse clock, or a fast one) counts. since is taken before
+	// the packet is sent, so a write that reads the same cannot have preceded it
+	return t.wroteGeneration[carrier] == generation && !t.wrote[carrier].Before(since)
 }
 
 // lastWritten is the carrier of the last packet that left for destination after since and before at, on the network

@@ -1017,7 +1017,7 @@ func (o *Outbound) newWatchdog(destination M.Socksaddr) *watchdog {
 }
 
 func (w *watchdog) onRead() {
-	w.lastRead.Store(time.Now().UnixNano())
+	w.lastRead.Store(monoNow())
 	// any answer ends the silence, a re-knock's or not
 	if w.unanswered.Load() != 0 {
 		w.unanswered.Store(0)
@@ -1028,7 +1028,7 @@ func (w *watchdog) onRead() {
 		// SPA v2: the re-knock's carrier opened it, and is used on this network from now on
 		// only when its packet left before this answer: an answer to the access before it proves nothing
 		if carrier := w.carrier.Swap(-1); carrier >= 0 &&
-			o.wroteSince(w.destination, Carrier(carrier), time.Unix(0, w.reknockAt.Load()), w.generation.Load()) {
+			o.wroteSince(w.destination, Carrier(carrier), fromMono(w.reknockAt.Load()), w.generation.Load()) {
 			kind := creditSave
 			if w.silenceProven.Load() {
 				kind = creditProcess
@@ -1049,7 +1049,7 @@ func (w *watchdog) onWrite(p []byte) {
 	if isWireGuardKeepalive(p) || w.knocked.Load() || !w.pending.CompareAndSwap(false, true) {
 		return
 	}
-	sentAt := time.Now().UnixNano()
+	sentAt := monoNow()
 	time.AfterFunc(w.outbound.silence, func() {
 		w.pending.Store(false)
 		if w.closed.Load() || w.lastRead.Load() >= sentAt || !w.knocked.CompareAndSwap(false, true) {
@@ -1064,7 +1064,7 @@ func (w *watchdog) onWrite(p []byte) {
 		from := o.carrier()
 		carrier, rotate := o.silenceCarrier(w.destination)
 		w.from.Store(int32(from))
-		w.reknockAt.Store(time.Now().UnixNano())
+		w.reknockAt.Store(monoNow())
 		if generation := o.generation.Load(); w.generation.Swap(generation) != generation {
 			// a silence on another network: nothing of the last one's re-knocks counts
 			w.unanswered.Store(0)
