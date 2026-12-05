@@ -274,6 +274,8 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 		}
 		return nil, FixedResponseStatus(message, dns.RcodeSuccess), exchangeDone, nil
 	}
+	// neko: the sender's EDNS0 padding is not sent on (client_padding_neko.go)
+	message = stripQueryPadding(message)
 	isSimpleRequest := len(message.Question) == 1 &&
 		len(message.Ns) == 0 &&
 		(len(message.Extra) == 0 || len(message.Extra) == 1 &&

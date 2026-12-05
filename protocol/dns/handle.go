@@ -49,8 +49,12 @@ func NewDNSConnection(ctx context.Context, router adapter.DNSRouter, conn net.Co
 		metadataInQuery := metadata
 		router.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, err error) {
 			if err != nil {
-				conn.Close()
-				return
+				// neko: SERVFAIL for a failed exchange, the connection kept (handle_neko.go)
+				response = ServerFailure(ctx, &message, err)
+				if response == nil {
+					conn.Close()
+					return
+				}
 			}
 			go writeStreamResponse(conn, &writeAccess, response)
 		})
@@ -140,8 +144,12 @@ func NewDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 			metadataInQuery := metadata
 			router.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, err error) {
 				if err != nil {
-					cancel(err)
-					return
+					// neko: SERVFAIL for a failed exchange, the connection kept (handle_neko.go)
+					response = ServerFailure(fastClose, &message, err)
+					if response == nil {
+						cancel(err)
+						return
+					}
 				}
 				timeout.Update()
 				responseBuffer, truncateErr := dns.TruncateDNSMessage(&message, response, frontHeadroom, rearHeadroom)
@@ -213,8 +221,12 @@ func newDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 			metadataInQuery := metadata
 			router.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, err error) {
 				if err != nil {
-					cancel(err)
-					return
+					// neko: SERVFAIL for a failed exchange, the connection kept (handle_neko.go)
+					response = ServerFailure(fastClose, &message, err)
+					if response == nil {
+						cancel(err)
+						return
+					}
 				}
 				timeout.Update()
 				responseBuffer, truncateErr := dns.TruncateDNSMessage(&message, response, frontHeadroom, rearHeadroom)
