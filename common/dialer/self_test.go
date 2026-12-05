@@ -154,7 +154,9 @@ func selfTest(inbounds, remote []string) (*selfDialer, *selfUnder) {
 	d := newSelfDialer(context.Background(), under, RefuseSelf{Inbounds: inbounds, RemoteInbounds: remote})
 	d.interfaces = func() []control.Interface {
 		return []control.Interface{
-			{Name: "lo", Addresses: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/8"), netip.MustParsePrefix("::1/128")}},
+			{Name: "lo", Flags: net.FlagLoopback, Addresses: []netip.Prefix{
+				netip.MustParsePrefix("127.0.0.1/8"), netip.MustParsePrefix("::1/128"), netip.MustParsePrefix("10.99.0.1/16"),
+			}},
 			{Name: "eth0", Addresses: []netip.Prefix{
 				netip.MustParsePrefix(selfLAN4 + "/24"), netip.MustParsePrefix(selfLAN6 + "/64"), netip.MustParsePrefix(selfLink + "/64"),
 			}},
@@ -192,16 +194,48 @@ func TestSelfAddresses(t *testing.T) {
 	} {
 		require.Equal(t, selfMachine, d.refuse(netip.MustParseAddr(address)), address)
 	}
-	for _, address := range []string{"fe80::11", "ff02::1", "ff01::1"} {
+	for _, address := range []string{"fe80::11"} {
 		require.Equal(t, selfLinkLocal, d.refuse(netip.MustParseAddr(address)), address)
 	}
+	// a group's datagram is looped back to this machine's own listeners
 	for _, address := range []string{
-		"192.0.2.11", "192.0.2.1", "192.0.2.255", "2001:db8::11", "fe80::11%eth0", "198.51.100.11", "128.0.0.1", "126.255.255.255",
-		"1.0.0.0", "::2", "::ffff:192.0.2.11", "64:ff9b::7f00:1", "169.254.1.1", "224.0.0.251",
+		"224.0.0.251", "239.255.255.250", "224.0.0.1", "239.1.2.3", "ff02::fb", "ff02::1", "ff01::1", "ff05::c", "ff0e::1",
+		"::ffff:224.0.0.251", "ff02::fb%eth0",
+	} {
+		require.Equal(t, selfMulticast, d.refuse(netip.MustParseAddr(address)), address)
+	}
+	// the broadcasts: all of IPv4, the last and the first address of an interface's prefix (not of a /31, a /32)
+	for _, address := range []string{"255.255.255.255", "::ffff:255.255.255.255", "192.0.2.255", "192.0.2.0"} {
+		require.Equal(t, selfBroadcast, d.refuse(netip.MustParseAddr(address)), address)
+	}
+	// a prefix of a loopback interface is this machine's whole, not 127/8 alone
+	for _, address := range []string{"127.0.0.2", "127.1.2.3", "10.99.0.2", "10.99.7.7", "10.99.200.1", "10.99.0.0", "10.99.255.255"} {
+		require.Equal(t, selfMachine, d.refuse(netip.MustParseAddr(address)), address)
+	}
+	for _, address := range []string{
+		"192.0.2.11", "192.0.2.1", "192.0.2.254", "2001:db8::11", "fe80::11%eth0", "198.51.100.11", "128.0.0.1", "126.255.255.255",
+		"1.0.0.0", "::2", "::ffff:192.0.2.11", "64:ff9b::7f00:1", "169.254.1.1", "240.0.0.1", "192.0.3.255", "10.98.255.255", "10.100.0.0", "8.8.8.8", "2606:4700::1111",
 	} {
 		require.Empty(t, d.refuse(netip.MustParseAddr(address)), address)
 	}
 	require.Empty(t, d.refuse(netip.Addr{}))
+}
+
+// A /31 or a /32 has no broadcast: its neighbour's address is dialed, and a point-to-point peer is not this machine.
+func TestSelfNoBroadcast(t *testing.T) {
+	t.Parallel()
+	d, _ := selfTest([]string{"in"}, nil)
+	d.interfaces = func() []control.Interface {
+		return []control.Interface{{Name: "ppp0", Addresses: []netip.Prefix{
+			netip.MustParsePrefix("192.0.2.40/31"), netip.MustParsePrefix("192.0.2.50/32"),
+		}}}
+	}
+	for _, address := range []string{"192.0.2.41", "192.0.2.51", "192.0.2.49"} {
+		require.Empty(t, d.refuse(netip.MustParseAddr(address)), address)
+	}
+	require.Equal(t, selfMachine, d.refuse(netip.MustParseAddr("192.0.2.40")))
+	require.Equal(t, selfMachine, d.refuse(netip.MustParseAddr("192.0.2.50")))
+	require.Equal(t, selfBroadcast, d.refuse(netip.MustParseAddr("255.255.255.255")))
 }
 
 // The kernel's own answer, on the machine the test runs on: every address of its interfaces is reached from itself,
@@ -364,7 +398,8 @@ func TestSelfPackets(t *testing.T) {
 			return d.ListenPacket(ctx, M.Socksaddr{})
 		},
 	}
-	self := []string{"127.0.0.1", "::1", "0.0.0.0", "::", "::ffff:127.0.0.1", selfLAN4, selfLAN6, selfKernel, "fe80::11", "127.0.0.53"}
+	self := []string{"127.0.0.1", "::1", "0.0.0.0", "::", "::ffff:127.0.0.1", selfLAN4, selfLAN6, selfKernel, "fe80::11", "127.0.0.53",
+		"224.0.0.251", "239.255.255.250", "ff02::fb", "255.255.255.255", "192.0.2.255", "127.9.9.9"}
 	for way, listen := range open {
 		for _, guarded := range []bool{true, false} {
 			ctx := selfContext("shared", "192.0.2.7")
