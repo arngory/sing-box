@@ -40,6 +40,8 @@ func (r RefuseSelf) Empty() bool {
 
 const (
 	selfMachine   = "this machine itself"
+	selfMulticast = "a multicast group, whose datagram this machine's own listeners get back (IP_MULTICAST_LOOP)"
+	selfBroadcast = "a broadcast address, whose datagram this machine's own listeners get too"
 	selfLinkLocal = "a link-local address of no named interface, this machine's as well as another's"
 	// the discard port: the kernel is asked for a route, nothing is sent
 	selfProbePort = 9
@@ -111,6 +113,14 @@ func (d *selfDialer) inbound(ctx context.Context) string {
 // a connect takes for loopback, in their IPv4-mapped forms too; an address one of its interfaces has; and an address
 // the kernel reaches from itself. The last two say the same where both answer: the list is the network manager's,
 // and a platform gives it none (Android) or late (a second after the network changed), the kernel answers always.
+// A multicast address is refused too: the kernel loops a datagram to a group back to the sockets of this machine
+// that joined it (mDNS, SSDP), and Go leaves the loop on. So is the IPv4 broadcast: 255.255.255.255 and, of each
+// IPv4 prefix of an interface, its last address and its network address (SO_BROADCAST is set on UDP sockets), and
+// any address inside a prefix of a loopback interface. These cannot be told from the kernel's answer: a connected
+// probe names the interface's address as the source, not the destination. They are asked of the interface list,
+// which Android does not give; a netlink route-type question (RTN_LOCAL, RTN_BROADCAST, RTN_MULTICAST) would
+// answer it on Linux but is denied to an Android app, and is no answer on the other platforms, so one portable
+// check was kept.
 // A link-local address without its interface is refused with them: the dialer picks the interface under us, and
 // the address is this machine's on one link and somebody else's on another.
 func (d *selfDialer) refuse(address netip.Addr) string {
@@ -123,9 +133,28 @@ func (d *selfDialer) refuse(address netip.Addr) string {
 	if bare.IsLoopback() || bare.IsUnspecified() {
 		return selfMachine
 	}
+	if bare.IsMulticast() {
+		return selfMulticast
+	}
+	if bare.Is4() && bare == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return selfBroadcast
+	}
 	for _, networkInterface := range d.interfaces() {
+		loopback := networkInterface.Flags&net.FlagLoopback != 0
 		for _, prefix := range networkInterface.Addresses {
-			if prefix.Addr().Unmap().WithZone("") == bare {
+			own := prefix.Addr().Unmap().WithZone("")
+			if own == bare {
+				return selfMachine
+			}
+			prefix = netip.PrefixFrom(own, prefix.Bits()).Masked()
+			if bare.Is4() && own.Is4() && prefix.Bits() <= 30 {
+				if loopback && prefix.Contains(bare) {
+					return selfMachine
+				}
+				if prefix.Contains(bare) && (bare == prefix.Addr() || bare == lastAddress(prefix)) {
+					return selfBroadcast
+				}
+			} else if loopback && bare.Is6() && own.Is6() && prefix.Contains(bare) {
 				return selfMachine
 			}
 		}
@@ -137,6 +166,15 @@ func (d *selfDialer) refuse(address netip.Addr) string {
 		return selfMachine
 	}
 	return ""
+}
+
+// lastAddress is the broadcast address of an IPv4 prefix.
+func lastAddress(prefix netip.Prefix) netip.Addr {
+	bytes := prefix.Addr().As4()
+	for bit := prefix.Bits(); bit < 32; bit++ {
+		bytes[bit/8] |= 0x80 >> (bit % 8)
+	}
+	return netip.AddrFrom4(bytes)
 }
 
 // reachesItself asks the kernel which address it would send to this one from: a route to an address of the machine
