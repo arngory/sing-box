@@ -268,11 +268,16 @@ func TestOutboundRefuseSelf(t *testing.T) {
 	} else {
 		t.Log("no address of a network on this machine: only loopback is tried")
 	}
+	// a client on this machine's own network is a remote one: its source is the machine's own address
+	ownLAN := "198.51.100.7"
+	if servers.network.IsValid() {
+		ownLAN = servers.network.String()
+	}
 	refused := map[string]context.Context{
 		"forward from loopback":      selfFrom(ctx, "forward", "127.0.0.1"),
 		"forward from elsewhere":     selfFrom(ctx, "forward", "192.0.2.7"),
 		"shared from elsewhere":      selfFrom(ctx, "shared", "192.0.2.7"),
-		"shared from its own LAN":    selfFrom(ctx, "shared", "198.51.100.7"),
+		"shared from its own LAN":    selfFrom(ctx, "shared", ownLAN),
 		"shared from nobody":         adapter.WithContext(ctx, &adapter.InboundContext{Inbound: "shared"}),
 		"forward handed by a detour": adapter.WithContext(ctx, &adapter.InboundContext{Inbound: "free", LastInbound: "forward"}),
 	}
@@ -372,13 +377,56 @@ func TestOutboundRefuseSelfOptions(t *testing.T) {
 	_, _, err = selfCore(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_remote_inbounds": ["nowhere"]}`)
 	require.ErrorContains(t, err, "refuse_self: inbound not found: nowhere")
 	_, _, err = selfCore(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_inbounds": ["forward"], "netns": "other"}`)
-	require.Error(t, err)
+	require.ErrorContains(t, err, "refuse_self is not for a dialer in another network namespace")
 	_, _, err = selfCore(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_inbounds": ["forward"], "detour": "other"}`)
-	require.Error(t, err)
-	for _, outbound := range []string{selfOutbound, `{"type": "direct", "tag": "direct"}`} {
+	require.ErrorContains(t, err, "`detour` is not supported in direct context")
+	for outbound, empty := range map[string]bool{selfOutbound: false, `{"type": "direct", "tag": "direct"}`: true} {
 		_, built, err := selfCore(t, servers, outbound)
 		require.NoError(t, err)
 		require.Equal(t, adapter.PreMatchFlow, built.(adapter.FlowOutbound).PreMatchFlow(N.NetworkICMP, netip.MustParseAddr("192.0.2.1")))
-		require.True(t, built.(dialer.DirectDialer).IsEmpty())
+		require.Equal(t, empty, built.(dialer.DirectDialer).IsEmpty(), outbound)
+	}
+}
+
+// Another outbound that dials through this one as its detour: its server's address is checked for the inbound of
+// the connection it carries (the direct outbound with the option is no empty one to detour to, either).
+func TestOutboundRefuseSelfDetour(t *testing.T) {
+	servers := startSelfServers(t)
+	ctx, _, err := selfCore(t, servers, selfOutbound+`, {"type": "socks", "tag": "via", "server": "127.0.0.1", "server_port": `+
+		strconv.Itoa(int(servers.tcp))+`, "detour": "direct"}`)
+	require.NoError(t, err)
+	via, loaded := service.FromContext[adapter.OutboundManager](ctx).Outbound("via")
+	require.True(t, loaded)
+	for _, from := range []context.Context{selfFrom(ctx, "forward", "127.0.0.1"), selfFrom(ctx, "shared", "192.0.2.7")} {
+		_, err = via.DialContext(from, N.NetworkTCP, M.ParseSocksaddrHostPort("example.com", 443))
+		require.ErrorContains(t, err, selfRefused)
+		require.ErrorContains(t, err, "is not let to")
+	}
+	// the server is dialed for a client that is let, which gets no answer of a socks server: not a refusal
+	_, err = via.DialContext(selfFrom(ctx, "free", "192.0.2.7"), N.NetworkTCP, M.ParseSocksaddrHostPort("example.com", 443))
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "is not let to")
+}
+
+// A datagram of a net.UDPAddr of no IP is the unspecified address to a socket: dropped on the outbound's own
+// ListenPacket, which gives the association back as it is (no iponly over it).
+func TestOutboundRefuseSelfNoAddress(t *testing.T) {
+	servers := startSelfServers(t)
+	ctx, built, err := selfCore(t, servers, selfOutbound)
+	require.NoError(t, err)
+	for who, guarded := range map[string]bool{"forward": true, "shared": true, "free": false} {
+		conn, err := built.ListenPacket(selfFrom(ctx, who, "192.0.2.7"), M.ParseSocksaddrHostPort("192.0.2.1", 9))
+		require.NoError(t, err, who)
+		for len(servers.packets) > 0 {
+			<-servers.packets
+		}
+		_, err = conn.WriteTo([]byte("ping"), &net.UDPAddr{Port: int(servers.udp)})
+		if guarded {
+			require.NoError(t, err, who)
+		}
+		if guarded {
+			require.False(t, servers.arrived(300*time.Millisecond), who)
+		}
+		conn.Close()
 	}
 }

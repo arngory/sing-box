@@ -81,9 +81,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		//nolint:staticcheck
 		domainStrategy: C.DomainStrategy(options.DomainStrategy),
 		dialer:         outboundDialer.(parallelResolveDialer),
-		isEmpty: reflect.DeepEqual(options.DialerOptions, option.DialerOptions{
-			AbstractDialerOptions: option.AbstractDialerOptions{UDPFragmentDefault: true},
-		}),
+		// with refuse_self the outbound is not empty: what a detour to it dials is checked, which is its point
+		isEmpty: len(options.RefuseSelfInbounds) == 0 && len(options.RefuseSelfRemoteInbounds) == 0 &&
+			reflect.DeepEqual(options.DialerOptions, option.DialerOptions{
+				AbstractDialerOptions: option.AbstractDialerOptions{UDPFragmentDefault: true},
+			}),
 		refuseSelf: append(append([]string(nil), refuseSelf.Inbounds...), refuseSelf.RemoteInbounds...),
 	}
 	//nolint:staticcheck

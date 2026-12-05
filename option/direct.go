@@ -40,8 +40,14 @@ type _DirectOutboundOptions struct {
 	// to be opened to: one the client gave, one a route's resolve handed over, one the outbound's own lookup of a
 	// name returned, and for a packet socket the destination of every datagram. Of a name's addresses the ones
 	// that are this machine are left out and the rest dialed; with none left the connection is refused. An
-	// inbound counts by the tag a connection came in with, and by the one that handed it over with a detour;
-	// what another outbound dials through this one as its detour for such a connection is checked the same.
+	// inbound counts by the tag a connection came in with, and by the one that handed it over with a detour
+	// (LastInbound: the last hop's only, a chain A, B, C loses A, and the shadowsocks inbounds start a connection
+	// afresh: list every inbound of such a chain); what another outbound dials through this one as its detour
+	// for such a connection is checked the same, and an outbound with this option is not an empty direct one for
+	// a detour. Multicast and broadcast addresses, the IPv6 subnet-router anycast address of a prefix this
+	// machine is on, and a loopback interface's prefixes are this machine as well; the interface list gives the
+	// last two (an Android app is given none, so there only the rest are). A UDP association's verdict for a
+	// destination is kept until 64 others were asked. ICMP flows are not checked: they come from a TUN alone
 	// An inbound or endpoint that is not in the configuration fails the start. Not with netns
 	RefuseSelfInbounds       badoption.Listable[string] `json:"refuse_self_inbounds,omitempty"`
 	RefuseSelfRemoteInbounds badoption.Listable[string] `json:"refuse_self_remote_inbounds,omitempty"`
