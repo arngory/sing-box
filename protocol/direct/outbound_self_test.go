@@ -1,0 +1,384 @@
+package direct_test
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"testing"
+	"time"
+
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/option"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+
+	"github.com/stretchr/testify/require"
+)
+
+const selfRefused = "this machine itself"
+
+// selfServers are what a connection must not reach: a TCP and a UDP listener of this machine that answer "self" to
+// whoever reaches them, on loopback (both families where there are both) and on an address of a network, if the
+// machine has one.
+type selfServers struct {
+	tcp, udp uint16
+	loopback []netip.Addr
+	network  netip.Addr
+	packets  chan netip.Addr
+}
+
+func startSelfServers(t *testing.T) *selfServers {
+	servers := &selfServers{packets: make(chan netip.Addr, 64)}
+	first, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	servers.tcp = uint16(first.Addr().(*net.TCPAddr).Port)
+	packets, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	servers.udp = uint16(packets.LocalAddr().(*net.UDPAddr).Port)
+	servers.loopback = []netip.Addr{netip.MustParseAddr("127.0.0.1")}
+	listeners, sockets := []net.Listener{first}, []net.PacketConn{packets}
+	also := []netip.Addr{netip.IPv6Loopback()}
+	addresses, _ := net.InterfaceAddrs()
+	for _, address := range addresses {
+		prefix, err := netip.ParsePrefix(address.String())
+		if err == nil && prefix.Addr().Is4() && !prefix.Addr().IsLoopback() && !prefix.Addr().IsLinkLocalUnicast() {
+			also = append(also, prefix.Addr())
+			break
+		}
+	}
+	for _, address := range also {
+		listener, err := net.Listen("tcp", net.JoinHostPort(address.String(), strconv.Itoa(int(servers.tcp))))
+		if err != nil {
+			t.Log("no listener on ", address, ": ", err)
+			continue
+		}
+		socket, err := net.ListenPacket("udp", net.JoinHostPort(address.String(), strconv.Itoa(int(servers.udp))))
+		if err != nil {
+			listener.Close()
+			t.Log("no socket on ", address, ": ", err)
+			continue
+		}
+		listeners, sockets = append(listeners, listener), append(sockets, socket)
+		if address.IsLoopback() {
+			servers.loopback = append(servers.loopback, address)
+		} else {
+			servers.network = address
+		}
+	}
+	for _, listener := range listeners {
+		t.Cleanup(func() { listener.Close() })
+		go func() {
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				conn.Write([]byte("self"))
+				conn.Close()
+			}
+		}()
+	}
+	for _, socket := range sockets {
+		t.Cleanup(func() { socket.Close() })
+		go func() {
+			buffer := make([]byte, 64)
+			for {
+				_, _, err := socket.ReadFrom(buffer)
+				if err != nil {
+					return
+				}
+				servers.packets <- M.AddrFromNet(socket.LocalAddr())
+			}
+		}()
+	}
+	return servers
+}
+
+func (s *selfServers) arrived(wait time.Duration) bool {
+	select {
+	case <-s.packets:
+		return true
+	case <-time.After(wait):
+		return false
+	}
+}
+
+func selfFreePort(t *testing.T) int {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
+// selfCore is a whole core: three inbounds, of which the direct outbound refuses "forward" this machine always and
+// "shared" for clients that are not on loopback, and names that resolve here.
+func selfCore(t *testing.T, servers *selfServers, outbound string) (context.Context, adapter.Outbound, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ctx = include.Context(ctx)
+	names := `"self.test": ["127.0.0.1", "::1"], "self4.test": "127.0.0.1", "any.test": ["0.0.0.0", "::"], "mapped.test": "::ffff:127.0.0.1"`
+	if servers.network.IsValid() {
+		names += `, "network.test": "` + servers.network.String() + `"`
+	}
+	var inbounds string
+	for _, tag := range []string{"forward", "shared", "free"} {
+		inbounds += `{"type": "mixed", "tag": "` + tag + `", "listen": "127.0.0.1", "listen_port": ` + strconv.Itoa(selfFreePort(t)) + `},`
+	}
+	var options option.Options
+	require.NoError(t, options.UnmarshalJSONContext(ctx, []byte(`{
+		"log": {"disabled": true},
+		"dns": {"servers": [{"type": "hosts", "tag": "names", "predefined": {`+names+`}}]},
+		"inbounds": [`+inbounds[:len(inbounds)-1]+`],
+		"outbounds": [`+outbound+`]
+	}`)))
+	instance, err := box.New(box.Options{Context: ctx, Options: options})
+	if err != nil {
+		return nil, nil, err
+	}
+	t.Cleanup(func() { instance.Close() })
+	err = instance.Start()
+	if err != nil {
+		return nil, nil, err
+	}
+	built, loaded := service.FromContext[adapter.OutboundManager](ctx).Outbound("direct")
+	require.True(t, loaded)
+	return ctx, built, nil
+}
+
+const selfOutbound = `{"type": "direct", "tag": "direct", "refuse_self_inbounds": ["forward"], "refuse_self_remote_inbounds": "shared"}`
+
+func selfFrom(ctx context.Context, inbound, source string) context.Context {
+	return adapter.WithContext(ctx, &adapter.InboundContext{Inbound: inbound, Source: M.ParseSocksaddrHostPort(source, 40000)})
+}
+
+// selfWays are the outbound's ways to a socket, as the route takes them: the stream ones answer with what the server
+// said, the packet ones send a datagram to the destination and say whether one arrived.
+type selfWay func(ctx context.Context, destination M.Socksaddr, addresses []netip.Addr) (bool, error)
+
+func selfWays(t *testing.T, built adapter.Outbound, servers *selfServers) (streams, packets map[string]selfWay) {
+	parallel, network, withDestination := built.(N.ParallelDialer), built.(dialer.ParallelNetworkDialer), built.(dialer.PacketDialerWithDestination)
+	said := func(conn net.Conn, err error) (bool, error) {
+		if err != nil {
+			return false, err
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		answer, _ := io.ReadAll(conn)
+		return string(answer) == "self", nil
+	}
+	sent := func(conn net.PacketConn, to netip.Addr, port uint16, err error) (bool, error) {
+		if err != nil {
+			return false, err
+		}
+		defer conn.Close()
+		for len(servers.packets) > 0 {
+			<-servers.packets
+		}
+		_, err = conn.WriteTo([]byte("ping"), M.SocksaddrFrom(to, port).UDPAddr())
+		require.NoError(t, err)
+		return servers.arrived(300 * time.Millisecond), nil
+	}
+	target := func(destination M.Socksaddr, addresses []netip.Addr) netip.Addr {
+		if destination.IsIP() {
+			return destination.Addr
+		}
+		return addresses[0]
+	}
+	streams = map[string]selfWay{
+		"DialContext": func(ctx context.Context, destination M.Socksaddr, addresses []netip.Addr) (bool, error) {
+			return said(built.DialContext(ctx, N.NetworkTCP, destination))
+		},
+		"DialParallel": func(ctx context.Context, destination M.Socksaddr, addresses []netip.Addr) (bool, error) {
+			return said(parallel.DialParallel(ctx, N.NetworkTCP, destination, addresses))
+		},
+		"DialParallelNetwork": func(ctx context.Context, destination M.Socksaddr, addresses []netip.Addr) (bool, error) {
+			return said(network.DialParallelNetwork(ctx, N.NetworkTCP, destination, addresses, nil, 0))
+		},
+		// a name the outbound looks up itself: what a route without a resolve hands it
+		"DialParallelNetwork of a name": func(ctx context.Context, destination M.Socksaddr, addresses []netip.Addr) (bool, error) {
+			return said(network.DialParallelNetwork(ctx, N.NetworkTCP, destination, nil, nil, 0))
+		},
+	}
+	packets = map[string]selfWay{
+		"ListenPacket": func(ctx context.Context, destination M.Socksaddr, addresses []netip.Addr) (bool, error) {
+			conn, err := built.ListenPacket(ctx, destination)
+			return sent(conn, target(destination, addresses), destination.Port, err)
+		},
+		"ListenPacketWithDestination": func(ctx context.Context, destination M.Socksaddr, addresses []netip.Addr) (bool, error) {
+			conn, _, err := withDestination.ListenPacketWithDestination(ctx, destination)
+			return sent(conn, target(destination, addresses), destination.Port, err)
+		},
+		"ListenSerialNetworkPacket": func(ctx context.Context, destination M.Socksaddr, addresses []netip.Addr) (bool, error) {
+			conn, _, err := network.ListenSerialNetworkPacket(ctx, destination, addresses, nil)
+			return sent(conn, target(destination, addresses), destination.Port, err)
+		},
+		"ListenSerialNetworkPacket of a name": func(ctx context.Context, destination M.Socksaddr, addresses []netip.Addr) (bool, error) {
+			conn, _, err := network.ListenSerialNetworkPacket(ctx, destination, nil, nil)
+			return sent(conn, target(destination, addresses), destination.Port, err)
+		},
+		// a connected datagram socket: the route's udp_connect
+		"DialParallelNetwork of UDP": func(ctx context.Context, destination M.Socksaddr, addresses []netip.Addr) (bool, error) {
+			conn, err := network.DialParallelNetwork(ctx, N.NetworkUDP, destination, addresses, nil, 0)
+			if err != nil {
+				return false, err
+			}
+			defer conn.Close()
+			for len(servers.packets) > 0 {
+				<-servers.packets
+			}
+			_, err = conn.Write([]byte("ping"))
+			require.NoError(t, err)
+			return servers.arrived(300 * time.Millisecond), nil
+		},
+	}
+	return
+}
+
+// A real outbound in a real core, with listeners of this machine behind every destination. A connection of a refused
+// inbound reaches none of them, whatever the destination is written as and whichever way the route opens it; the
+// same connection of an inbound that is not refused, and of the shared one from loopback, reaches each: nothing but
+// the option stands between.
+func TestOutboundRefuseSelf(t *testing.T) {
+	servers := startSelfServers(t)
+	ctx, built, err := selfCore(t, servers, selfOutbound)
+	require.NoError(t, err)
+	streams, packets := selfWays(t, built, servers)
+	type destination struct {
+		host      string
+		addresses []netip.Addr
+	}
+	destinations := []destination{
+		{"127.0.0.1", nil},
+		{"self4.test", servers.loopback[:1]},
+		{"self.test", servers.loopback},
+	}
+	if len(servers.loopback) > 1 {
+		destinations = append(destinations, destination{"::1", nil})
+	} else {
+		t.Log("no IPv6 loopback on this machine")
+	}
+	if servers.network.IsValid() {
+		destinations = append(destinations, destination{servers.network.String(), nil}, destination{"network.test", []netip.Addr{servers.network}})
+	} else {
+		t.Log("no address of a network on this machine: only loopback is tried")
+	}
+	refused := map[string]context.Context{
+		"forward from loopback":      selfFrom(ctx, "forward", "127.0.0.1"),
+		"forward from elsewhere":     selfFrom(ctx, "forward", "192.0.2.7"),
+		"shared from elsewhere":      selfFrom(ctx, "shared", "192.0.2.7"),
+		"shared from its own LAN":    selfFrom(ctx, "shared", "198.51.100.7"),
+		"shared from nobody":         adapter.WithContext(ctx, &adapter.InboundContext{Inbound: "shared"}),
+		"forward handed by a detour": adapter.WithContext(ctx, &adapter.InboundContext{Inbound: "free", LastInbound: "forward"}),
+	}
+	let := map[string]context.Context{
+		"free":                      selfFrom(ctx, "free", "192.0.2.7"),
+		"shared from loopback":      selfFrom(ctx, "shared", "127.0.0.1"),
+		"shared from IPv6 loopback": selfFrom(ctx, "shared", "::1"),
+		"no inbound":                ctx,
+	}
+	for _, to := range destinations {
+		for _, ways := range []struct {
+			ways map[string]selfWay
+			port uint16
+		}{{streams, servers.tcp}, {packets, servers.udp}} {
+			target := M.ParseSocksaddrHostPort(to.host, ways.port)
+			for way, open := range ways.ways {
+				if target.IsIP() && (way == "DialParallelNetwork of a name" || way == "ListenSerialNetworkPacket of a name") {
+					continue
+				}
+				for who, from := range refused {
+					reached, err := open(from, target, to.addresses)
+					require.ErrorContains(t, err, selfRefused, "%s to %s, %s", way, to.host, who)
+					require.ErrorContains(t, err, "is not let to", "%s to %s, %s", way, to.host, who)
+					require.False(t, reached)
+				}
+				for who, from := range let {
+					reached, err := open(from, target, to.addresses)
+					require.NoError(t, err, "%s to %s, %s", way, to.host, who)
+					require.True(t, reached, "%s to %s, %s", way, to.host, who)
+				}
+			}
+		}
+	}
+	// the unspecified address and the mapped loopback, which a connect takes for this machine: refused as written
+	// and as a name's answer
+	for _, host := range []string{"0.0.0.0", "::", "::ffff:127.0.0.1", "any.test", "mapped.test", "127.0.0.53", "127.255.255.254"} {
+		target := M.ParseSocksaddrHostPort(host, servers.tcp)
+		for _, way := range []string{"DialContext", "DialParallelNetwork of a name"} {
+			if target.IsIP() && way != "DialContext" {
+				continue
+			}
+			_, err := streams[way](refused["forward from loopback"], target, nil)
+			require.ErrorContains(t, err, selfRefused, "%s to %s", way, host)
+		}
+		target.Port = servers.udp
+		_, err := packets["ListenPacket"](refused["shared from elsewhere"], target, servers.loopback)
+		require.ErrorContains(t, err, selfRefused, host)
+	}
+}
+
+// An association opened for another machine: the socket is not connected, and a later datagram of the same client
+// that names this machine is dropped, not sent. The same datagram of a client that is let is delivered.
+func TestOutboundRefuseSelfLaterPacket(t *testing.T) {
+	servers := startSelfServers(t)
+	ctx, built, err := selfCore(t, servers, selfOutbound)
+	require.NoError(t, err)
+	network := built.(dialer.ParallelNetworkDialer)
+	elsewhere := M.ParseSocksaddrHostPort("192.0.2.1", 9)
+	open := map[string]func(ctx context.Context) (net.PacketConn, error){
+		"ListenPacket": func(ctx context.Context) (net.PacketConn, error) { return built.ListenPacket(ctx, elsewhere) },
+		"ListenSerialNetworkPacket": func(ctx context.Context) (net.PacketConn, error) {
+			conn, _, err := network.ListenSerialNetworkPacket(ctx, elsewhere, nil, nil)
+			return conn, err
+		},
+	}
+	// the socket is an IPv4 one, opened for an IPv4 destination
+	self := []netip.Addr{servers.loopback[0]}
+	if servers.network.IsValid() {
+		self = append(self, servers.network)
+	}
+	for way, listen := range open {
+		for who, guarded := range map[string]bool{"forward": true, "shared": true, "free": false} {
+			conn, err := listen(selfFrom(ctx, who, "192.0.2.7"))
+			require.NoError(t, err, "%s %s", way, who)
+			for round := 0; round < 2; round++ {
+				for _, address := range self {
+					for len(servers.packets) > 0 {
+						<-servers.packets
+					}
+					n, err := conn.WriteTo([]byte("ping"), M.SocksaddrFrom(address, servers.udp).UDPAddr())
+					require.NoError(t, err, "%s %s", way, who)
+					require.Equal(t, 4, n)
+					require.Equal(t, !guarded, servers.arrived(300*time.Millisecond), "%s %s to %s", way, who, address)
+				}
+			}
+			conn.Close()
+		}
+	}
+}
+
+// What the option is not built with: an inbound that is not there (it would refuse nothing), and a dialer in another
+// network namespace. With it the outbound is what it was: its ICMP port is still made of the default dialer.
+func TestOutboundRefuseSelfOptions(t *testing.T) {
+	servers := startSelfServers(t)
+	_, _, err := selfCore(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_inbounds": ["forward", "nowhere"]}`)
+	require.ErrorContains(t, err, "refuse_self: inbound not found: nowhere")
+	_, _, err = selfCore(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_remote_inbounds": ["nowhere"]}`)
+	require.ErrorContains(t, err, "refuse_self: inbound not found: nowhere")
+	_, _, err = selfCore(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_inbounds": ["forward"], "netns": "other"}`)
+	require.Error(t, err)
+	_, _, err = selfCore(t, servers, `{"type": "direct", "tag": "direct", "refuse_self_inbounds": ["forward"], "detour": "other"}`)
+	require.Error(t, err)
+	for _, outbound := range []string{selfOutbound, `{"type": "direct", "tag": "direct"}`} {
+		_, built, err := selfCore(t, servers, outbound)
+		require.NoError(t, err)
+		require.Equal(t, adapter.PreMatchFlow, built.(adapter.FlowOutbound).PreMatchFlow(N.NetworkICMP, netip.MustParseAddr("192.0.2.1")))
+		require.True(t, built.(dialer.DirectDialer).IsEmpty())
+	}
+}

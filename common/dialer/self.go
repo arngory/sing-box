@@ -1,0 +1,353 @@
+package dialer
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/control"
+	E "github.com/sagernet/sing/common/exceptions"
+	F "github.com/sagernet/sing/common/format"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+)
+
+// RefuseSelf (Niko) is the direct outbound's refuse_self_inbounds and refuse_self_remote_inbounds (option/direct.go):
+// for a connection of one of these inbounds the dialer opens nothing, and sends no datagram, to this machine itself.
+type RefuseSelf struct {
+	// Inbounds: every connection of these
+	Inbounds []string
+	// RemoteInbounds: of these, the connections whose client is not on loopback
+	RemoteInbounds []string
+	Logger         logger.ContextLogger
+}
+
+func (r RefuseSelf) Empty() bool {
+	return len(r.Inbounds) == 0 && len(r.RemoteInbounds) == 0
+}
+
+const (
+	selfMachine   = "this machine itself"
+	selfLinkLocal = "a link-local address of no named interface, this machine's as well as another's"
+	// the discard port: the kernel is asked for a route, nothing is sent
+	selfProbePort = 9
+	// the destinations one association is answered for from memory
+	selfAsked = 64
+)
+
+// selfDialer stands between a dialer's lookups and its sockets: NewWithOptions puts the resolving dialer over it and
+// the default dialer under it. What reaches it is therefore always an address, whoever named it: the client, a
+// route's resolve, the dialer's own lookup of a name (resolve.go), which is the one nothing above can check. There
+// is no other way from the outbound to a socket.
+type selfDialer struct {
+	dialer     ParallelNetworkDialer
+	logger     logger.ContextLogger
+	always     map[string]bool
+	remote     map[string]bool
+	interfaces func() []control.Interface
+	reaches    func(address netip.Addr) bool
+}
+
+var _ ParallelNetworkDialer = (*selfDialer)(nil)
+
+func newSelfDialer(ctx context.Context, dialer ParallelNetworkDialer, options RefuseSelf) *selfDialer {
+	d := &selfDialer{
+		dialer:     dialer,
+		logger:     options.Logger,
+		always:     make(map[string]bool),
+		remote:     make(map[string]bool),
+		interfaces: func() []control.Interface { return nil },
+		reaches:    reachesItself,
+	}
+	if d.logger == nil {
+		d.logger = log.NewNOPFactory().Logger()
+	}
+	for _, tag := range options.Inbounds {
+		d.always[tag] = true
+	}
+	for _, tag := range options.RemoteInbounds {
+		d.remote[tag] = true
+	}
+	if networkManager := service.FromContext[adapter.NetworkManager](ctx); networkManager != nil {
+		// read at each question, never kept: the list is the network manager's, as fresh as its monitor makes it
+		d.interfaces = func() []control.Interface { return networkManager.InterfaceFinder().Interfaces() }
+	}
+	return d
+}
+
+// inbound is the inbound a connection is refused this machine for, or none. The inbound it came in by counts and so
+// does the one that handed it over by a detour. A client is local only by a loopback source address: a connection
+// with no source, or with this machine's address on a network, is a remote one.
+func (d *selfDialer) inbound(ctx context.Context) string {
+	metadata := adapter.ContextFrom(ctx)
+	if metadata == nil {
+		return ""
+	}
+	local := metadata.Source.Addr.Unmap().IsLoopback()
+	for _, tag := range [2]string{metadata.Inbound, metadata.LastInbound} {
+		if tag == "" {
+			continue
+		}
+		if d.always[tag] || d.remote[tag] && !local {
+			return tag
+		}
+	}
+	return ""
+}
+
+// refuse says why an address is not dialed, or nothing. This machine is: loopback and the unspecified address, which
+// a connect takes for loopback, in their IPv4-mapped forms too; an address one of its interfaces has; and an address
+// the kernel reaches from itself. The last two say the same where both answer: the list is the network manager's,
+// and a platform gives it none (Android) or late (a second after the network changed), the kernel answers always.
+// A link-local address without its interface is refused with them: the dialer picks the interface under us, and
+// the address is this machine's on one link and somebody else's on another.
+func (d *selfDialer) refuse(address netip.Addr) string {
+	address = address.Unmap()
+	if !address.IsValid() {
+		return ""
+	}
+	// a zone says something of a link-local address only: "::%eth0" is "::" to a connect
+	bare := address.WithZone("")
+	if bare.IsLoopback() || bare.IsUnspecified() {
+		return selfMachine
+	}
+	for _, networkInterface := range d.interfaces() {
+		for _, prefix := range networkInterface.Addresses {
+			if prefix.Addr().Unmap().WithZone("") == bare {
+				return selfMachine
+			}
+		}
+	}
+	if isLinkScoped(address) && address.Zone() == "" {
+		return selfLinkLocal
+	}
+	if d.reaches(address) {
+		return selfMachine
+	}
+	return ""
+}
+
+// reachesItself asks the kernel which address it would send to this one from: a route to an address of the machine
+// is a local one, and its source is that address (or loopback). A UDP socket is connected for the answer and closed;
+// no packet leaves. An address there is no route to is nobody's.
+func reachesItself(address netip.Addr) bool {
+	conn, err := net.DialUDP(N.NetworkUDP, nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, selfProbePort)))
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	source := M.AddrFromNet(conn.LocalAddr()).Unmap().WithZone("")
+	return source.IsValid() && (source.IsLoopback() || source == address.Unmap().WithZone(""))
+}
+
+// others is what of a destination is dialed: all of it for a connection that is none of the inbounds', the addresses
+// without this machine's own for one that is, and an error where none is left. A name's addresses are taken one by
+// one, as a route's reject by address would not: the public address of a name that has loopback beside it is dialed.
+func (d *selfDialer) others(ctx context.Context, destination M.Socksaddr, addresses []netip.Addr) (string, []netip.Addr, error) {
+	inbound := d.inbound(ctx)
+	if inbound == "" {
+		return "", addresses, nil
+	}
+	asked := addresses
+	if len(asked) == 0 {
+		if !destination.IsIP() {
+			// nothing to connect to: the dialer under refuses a name, and a packet socket is checked by the packet
+			return inbound, addresses, nil
+		}
+		asked = []netip.Addr{destination.Addr}
+	}
+	var (
+		kept    []netip.Addr
+		refused []string
+	)
+	for _, address := range asked {
+		if reason := d.refuse(address); reason != "" {
+			refused = append(refused, F.ToString(address, " (", reason, ")"))
+			continue
+		}
+		kept = append(kept, address)
+	}
+	if len(refused) == 0 {
+		return inbound, addresses, nil
+	}
+	if len(kept) == 0 {
+		return inbound, nil, E.New("inbound/", inbound, " is not let to ", strings.Join(refused, ", "))
+	}
+	d.logger.InfoContext(ctx, "inbound/", inbound, " is not let to ", strings.Join(refused, ", "), ": left out")
+	return inbound, kept, nil
+}
+
+func (d *selfDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	_, _, err := d.others(ctx, destination, nil)
+	if err != nil {
+		return nil, err
+	}
+	return d.dialer.DialContext(ctx, network, destination)
+}
+
+func (d *selfDialer) DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy, fallbackDelay time.Duration) (net.Conn, error) {
+	_, destinationAddresses, err := d.others(ctx, destination, destinationAddresses)
+	if err != nil {
+		return nil, err
+	}
+	return d.dialer.DialParallelNetwork(ctx, network, destination, destinationAddresses, strategy, fallbackDelay)
+}
+
+func (d *selfDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	inbound, _, err := d.others(ctx, destination, nil)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := d.dialer.ListenPacket(ctx, destination)
+	if err != nil || inbound == "" {
+		return conn, err
+	}
+	return d.packetConn(ctx, inbound, conn), nil
+}
+
+func (d *selfDialer) ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy) (net.PacketConn, netip.Addr, error) {
+	inbound, destinationAddresses, err := d.others(ctx, destination, destinationAddresses)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	conn, address, err := d.dialer.ListenSerialNetworkPacket(ctx, destination, destinationAddresses, strategy)
+	if err != nil || inbound == "" {
+		return conn, address, err
+	}
+	return d.packetConn(ctx, inbound, conn), address, nil
+}
+
+func (d *selfDialer) Upstream() any {
+	return d.dialer
+}
+
+// selfPacketConn is an association of one of the inbounds: its socket is not connected, so the address it was opened
+// for says nothing of the next datagram's. Each one is asked for, and one to this machine is dropped as if sent.
+type selfPacketConn struct {
+	N.NetPacketConn
+	ctx     context.Context
+	dialer  *selfDialer
+	inbound string
+	access  sync.Mutex
+	asked   map[netip.Addr]bool
+	told    atomic.Bool
+}
+
+func (d *selfDialer) packetConn(ctx context.Context, inbound string, conn net.PacketConn) *selfPacketConn {
+	return &selfPacketConn{
+		NetPacketConn: bufio.NewPacketConn(conn),
+		ctx:           ctx,
+		dialer:        d,
+		inbound:       inbound,
+		asked:         make(map[netip.Addr]bool),
+	}
+}
+
+// drop: the answer for an address is asked once for an association (a question to the kernel costs more than the
+// datagram), for its last destinations.
+func (c *selfPacketConn) drop(destination M.Socksaddr) bool {
+	if !destination.IsIP() {
+		return false
+	}
+	address := destination.Addr.Unmap()
+	c.access.Lock()
+	refused, known := c.asked[address]
+	c.access.Unlock()
+	var reason string
+	if !known {
+		reason = c.dialer.refuse(address)
+		refused = reason != ""
+		c.access.Lock()
+		if len(c.asked) >= selfAsked {
+			clear(c.asked)
+		}
+		c.asked[address] = refused
+		c.access.Unlock()
+	}
+	if !refused {
+		return false
+	}
+	if reason == "" {
+		reason = selfMachine
+	}
+	if c.told.CompareAndSwap(false, true) {
+		c.dialer.logger.ErrorContext(c.ctx, "inbound/", c.inbound, " is not let to ", destination, " (", reason, "): packets dropped")
+	} else {
+		c.dialer.logger.DebugContext(c.ctx, "dropped packet to ", destination)
+	}
+	return true
+}
+
+func (c *selfPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+	if c.drop(M.SocksaddrFromNet(addr)) {
+		return len(p), nil
+	}
+	return c.NetPacketConn.WriteTo(p, addr)
+}
+
+func (c *selfPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	if c.drop(destination) {
+		buffer.Release()
+		return nil
+	}
+	return c.NetPacketConn.WritePacket(buffer, destination)
+}
+
+func (c *selfPacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	writer, created := bufio.CreatePacketBatchWriter(c.NetPacketConn)
+	if !created {
+		return nil, false
+	}
+	return &selfPacketBatchWriter{c, writer}, true
+}
+
+func (c *selfPacketConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *selfPacketConn) Upstream() any {
+	return c.NetPacketConn
+}
+
+type selfPacketBatchWriter struct {
+	*selfPacketConn
+	writer N.PacketBatchWriter
+}
+
+func (w *selfPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	if len(buffers) == 0 || len(buffers) != len(destinations) {
+		buf.ReleaseMulti(buffers)
+		return os.ErrInvalid
+	}
+	writeIndex := 0
+	for index, destination := range destinations {
+		if w.drop(destination) {
+			buffers[index].Release()
+			continue
+		}
+		buffers[writeIndex] = buffers[index]
+		destinations[writeIndex] = destination
+		writeIndex++
+	}
+	if writeIndex == 0 {
+		return nil
+	}
+	return w.writer.WritePacketBatch(buffers[:writeIndex], destinations[:writeIndex])
+}
+
+var (
+	_ N.NetPacketConn           = (*selfPacketConn)(nil)
+	_ N.PacketBatchWriteCreator = (*selfPacketConn)(nil)
+)
