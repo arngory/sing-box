@@ -230,7 +230,7 @@ replace masterdnsvpn-go => ./third_party/masterdnsvpn
 
 replace github.com/yggdrasil-network/yggdrasil-go => github.com/arngory/yggdrasil-go v0.5.16-0.20261122152123-0868f924c764
 
-replace github.com/sagernet/cronet-go => github.com/arngory/cronet-go v0.0.0-20261201133716-3cd23713aa62
+replace github.com/sagernet/cronet-go => github.com/arngory/cronet-go v0.0.0-20261205090645-d3bd413e6644
 
 replace github.com/sagernet/cronet-go/lib/android_arm64 => github.com/arngory/cronet-go/lib/android_arm64 v0.0.0-20261201133716-3cd23713aa62
 
