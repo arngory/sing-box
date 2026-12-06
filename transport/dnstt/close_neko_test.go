@@ -118,8 +118,9 @@ func relayToTunnel(tunnel *testServer) func(query []byte) []byte {
 }
 
 // startStreamResolver is a DNS over TCP resolver, or DoT with a certificate for example.com, that asks the dnstt
-// server over UDP; cut closes the connections it took.
-func startStreamResolver(t *testing.T, tunnel *testServer, overTLS bool) (address string, tlsOptions option.OutboundTLSOptions, cut func()) {
+// server over UDP; cut closes the connections it took, and drained says whether every connection it took has ended:
+// the client closed it and what the client had sent on it before has been asked of the dnstt server.
+func startStreamResolver(t *testing.T, tunnel *testServer, overTLS bool) (address string, tlsOptions option.OutboundTLSOptions, cut func(), drained func() bool) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -137,6 +138,7 @@ func startStreamResolver(t *testing.T, tunnel *testServer, overTLS bool) (addres
 	t.Cleanup(func() { listener.Close() })
 	var access sync.Mutex
 	var conns []net.Conn
+	var relays atomic.Int64
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -145,8 +147,12 @@ func startStreamResolver(t *testing.T, tunnel *testServer, overTLS bool) (addres
 			}
 			access.Lock()
 			conns = append(conns, conn)
+			relays.Add(1)
 			access.Unlock()
-			go tcpToUDP(conn, tunnel.conn.LocalAddr())
+			go func() {
+				defer relays.Add(-1)
+				tcpToUDP(conn, tunnel.conn.LocalAddr())
+			}()
 		}
 	}()
 	return listener.Addr().String(), tlsOptions, func() {
@@ -155,7 +161,7 @@ func startStreamResolver(t *testing.T, tunnel *testServer, overTLS bool) (addres
 		for _, conn := range conns {
 			conn.Close()
 		}
-	}
+	}, func() bool { return relays.Load() == 0 }
 }
 
 func newCloseTestClient(t *testing.T, resolverURL, pubkey string, dialer N.Dialer, tlsOptions option.OutboundTLSOptions) *Client {
@@ -195,11 +201,15 @@ func TestNekoDNSTTCloseStops(t *testing.T) {
 			baseline := len(clientGoroutines())
 			dialer := &holdDialer{Dialer: ctxDialer{}}
 			var client *Client
+			// whether what the client sent before Close has all reached the dnstt server: at once over UDP and DoH, at
+			// the end of the resolver's reading over TCP and DoT
+			drained := func() bool { return true }
 			switch kind {
 			case "UDP":
 				client = newCloseTestClient(t, "udp://"+tunnel.conn.LocalAddr().String(), pubkey, dialer, option.OutboundTLSOptions{})
 			case "TCP", "DoT":
-				address, tlsOptions, _ := startStreamResolver(t, tunnel, kind == "DoT")
+				address, tlsOptions, _, streamDrained := startStreamResolver(t, tunnel, kind == "DoT")
+				drained = streamDrained
 				scheme := map[string]string{"TCP": "tcp://", "DoT": "tls://"}[kind]
 				client = newCloseTestClient(t, scheme+address, pubkey, dialer, tlsOptions)
 			default:
@@ -226,6 +236,8 @@ func TestNekoDNSTTCloseStops(t *testing.T) {
 			client.Close()
 			dials := dialer.dials.Load()
 			waitForGoroutines(t, baseline)
+			// a stream resolver may still be reading queries the client wrote before Close; they are not "after Close"
+			waitFor(t, "the resolver's connections ended", drained)
 			queries := tunnel.queries.Load()
 			time.Sleep(1500 * time.Millisecond)
 			if after := tunnel.queries.Load(); after != queries {
@@ -245,7 +257,7 @@ func TestNekoDNSTTCloseDuringRedial(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			tunnel, pubkey := startTestServer(t, "t.example.com")
 			baseline := len(clientGoroutines())
-			address, tlsOptions, cut := startStreamResolver(t, tunnel, kind == "DoT")
+			address, tlsOptions, cut, _ := startStreamResolver(t, tunnel, kind == "DoT")
 			dialer := &holdDialer{Dialer: ctxDialer{}}
 			scheme := map[string]string{"TCP": "tcp://", "DoT": "tls://"}[kind]
 			client := newCloseTestClient(t, scheme+address, pubkey, dialer, tlsOptions)
