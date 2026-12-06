@@ -142,6 +142,24 @@ func nekoFreePort(t *testing.T, network string) int {
 	return listener.Addr().(*net.TCPAddr).Port
 }
 
+// nekoClosedTCP is an address on 127.0.0.1 that refuses a connection for the whole test: the local end of a
+// connection the test holds, so no listener (a box's inbound on a port nekoFreePort gave back) can bind it, where a
+// port merely freed may be handed out again.
+func nekoClosedTCP(t *testing.T) *net.TCPAddr {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn.LocalAddr().(*net.TCPAddr)
+}
+
 func nekoSelfSigned(t *testing.T) (string, string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

@@ -24,8 +24,8 @@ func TestNekoHysteria2AwaitDial(t *testing.T) {
 	})
 	// one that speaks first
 	banner := nekoServe(t, func(conn net.Conn) { conn.Write([]byte("hello")) })
-	// a port nothing listens on
-	closed := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: nekoFreePort(t, "tcp")}
+	// a port nothing listens on, held so that no other listener of the test takes it
+	closed := nekoClosedTCP(t)
 
 	certificate, key := nekoSelfSigned(t)
 	serverPort := nekoFreePort(t, "udp")
