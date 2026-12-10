@@ -88,6 +88,63 @@ func TestNekoMasterDNSVPNUplink(t *testing.T) {
 	}
 }
 
+// The binding the client's sockets get follows the remote the client has Control with (the resolver the socket sends
+// to; the session's unconnected sockets, the first one's of its resolvers, or a loopback one's where all are): a
+// loopback remote is bound to no interface, a socket bound to the uplink does not reach a loopback resolver (a local
+// stub, a relay on 127.0.0.1), and none is routed into the core's own TUN, a loopback address being in the local
+// table, before the TUN's rules. Any other, and no remote at all (0.0.0.0:0), is bound as bind_interface says.
+func TestNekoMasterDNSVPNControlLoopbackRemote(t *testing.T) {
+	outbound, err := NewOutbound(context.Background(), nil, log.NewNOPFactory().Logger(), "mdv", option.MasterDNSVPNOutboundOptions{
+		DialerOptions: option.DialerOptions{
+			AbstractDialerOptions: option.AbstractDialerOptions{BindInterface: "lo"},
+		},
+		Domains:          []string{"v.example.com"},
+		Resolvers:        []string{"192.0.2.53"},
+		EncryptionMethod: 2,
+		EncryptionKey:    strings.Repeat("k", 32),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	control, _ := outbound.(*Outbound).dialer.UDPListenerControl()
+	if control == nil {
+		t.Fatal("no control")
+	}
+	for _, tc := range []struct{ remote, want string }{
+		{"192.0.2.53:53", "lo"},
+		{"[2001:db8::53]:53", "lo"},
+		{"0.0.0.0:0", "lo"},
+		{"127.0.0.1:53", ""},
+		{"127.0.0.53:53", ""},
+		{"[::1]:53", ""},
+		{"[::ffff:127.0.0.1]:53", ""},
+	} {
+		listenConfig := net.ListenConfig{Control: func(network, address string, rc syscall.RawConn) error {
+			return control(network, tc.remote, rc)
+		}}
+		conn, err := listenConfig.ListenPacket(context.Background(), "udp", "0.0.0.0:0")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.remote, err)
+		}
+		raw, err := conn.(*net.UDPConn).SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var device string
+		var deviceErr error
+		_ = raw.Control(func(fd uintptr) {
+			device, deviceErr = unix.GetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE)
+		})
+		conn.Close()
+		if deviceErr != nil {
+			t.Fatal(deviceErr)
+		}
+		if device != tc.want {
+			t.Errorf("remote %s: the socket bound to %q, want %q", tc.remote, device, tc.want)
+		}
+	}
+}
+
 // nekoProtect is a protect server as the app's (libcore serveProtect): an fd and one byte in, 0x01 out. It keeps the
 // fds, its own copies of the client's sockets.
 type nekoProtect struct {
