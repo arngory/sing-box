@@ -319,22 +319,15 @@ func (c *Client) StartAsyncRuntime(parentCtx context.Context) error {
 	case <-c.rebindSignal:
 	default:
 	}
-	remote := c.sessionResolver()
-	conns := make([]*net.UDPConn, 0, c.tunnelRX_TX_Workers)
-	for i := 0; i < c.tunnelRX_TX_Workers; i++ {
-		conn, err := c.listenUDPProtected(runtimeCtx, "0.0.0.0:0", remote)
-		if err != nil {
-			for _, opened := range conns {
-				_ = opened.Close()
-			}
-			cancel()
-			c.asyncCancel = nil
-			return fmt.Errorf("failed to open tunnel socket %d/%d: %w", i+1, c.tunnelRX_TX_Workers, err)
-		}
-		conns = append(conns, conn)
+	conns, loopbackConn, err := c.openTunnelSockets(runtimeCtx, c.tunnelRX_TX_Workers)
+	if err != nil {
+		cancel()
+		c.asyncCancel = nil
+		return err
 	}
 
 	c.tunnelConns = conns
+	c.loopbackConn = loopbackConn
 	c.tunnelSlots = make([]*atomic.Pointer[net.UDPConn], len(conns))
 	for i, conn := range conns {
 		c.tunnelSlots[i] = new(atomic.Pointer[net.UDPConn])
@@ -365,6 +358,13 @@ func (c *Client) StartAsyncRuntime(parentCtx context.Context) error {
 		c.asyncWG.Add(1)
 		go c.asyncReaderWorker(runtimeCtx, i, c.tunnelSlots[i])
 	}
+	if c.loopbackConn != nil {
+		// neko: the loopback resolvers' socket has its own reader
+		loopbackSlot := new(atomic.Pointer[net.UDPConn])
+		loopbackSlot.Store(c.loopbackConn)
+		c.asyncWG.Add(1)
+		go c.asyncReaderWorker(runtimeCtx, c.tunnelRX_TX_Workers, loopbackSlot)
+	}
 
 	// 5. Spawn Processor Workers (Parallel data analysis)
 	for i := 0; i < c.tunnelProcessWorkers; i++ {
@@ -381,7 +381,7 @@ func (c *Client) StartAsyncRuntime(parentCtx context.Context) error {
 	// 7. Spawn Writer Workers (UDP send stage)
 	for i := 0; i < c.tunnelRX_TX_Workers; i++ {
 		c.asyncWG.Add(1)
-		go c.asyncWriterWorker(runtimeCtx, i, c.tunnelSlots[i])
+		go c.asyncWriterWorker(runtimeCtx, i, c.tunnelSlots[i], c.loopbackConn)
 	}
 
 	// 8. Spawn Dispatcher (Fair Queuing & Packing)
@@ -520,7 +520,7 @@ drainRX:
 }
 
 func (c *Client) closeTunnelSockets() {
-	if c == nil || len(c.tunnelConns) == 0 {
+	if c == nil {
 		return
 	}
 	for _, conn := range c.tunnelConns {
@@ -528,8 +528,46 @@ func (c *Client) closeTunnelSockets() {
 			_ = conn.Close()
 		}
 	}
+	if c.loopbackConn != nil {
+		_ = c.loopbackConn.Close()
+		c.loopbackConn = nil
+	}
 	c.tunnelConns = nil
 	c.tunnelSlots = nil
+}
+
+// openTunnelSockets opens the session's count unconnected sockets, for the
+// workers, and the one for the loopback resolvers where the session has some
+// next to others (neko addition; sessionResolvers): that one is opened with a
+// loopback remote, so that the embedding program binds no interface for it.
+func (c *Client) openTunnelSockets(ctx context.Context, count int) ([]*net.UDPConn, *net.UDPConn, error) {
+	remote, loopback := c.sessionResolvers()
+	conns := make([]*net.UDPConn, 0, count)
+	closeAll := func() {
+		for _, opened := range conns {
+			_ = opened.Close()
+		}
+	}
+	for i := 0; i < count; i++ {
+		conn, err := c.listenUDPProtected(ctx, "0.0.0.0:0", remote)
+		if err != nil {
+			closeAll()
+			return nil, nil, fmt.Errorf("failed to open tunnel socket %d/%d: %w", i+1, count, err)
+		}
+		conns = append(conns, conn)
+	}
+	if loopback == "" {
+		return conns, nil, nil
+	}
+	loopbackConn, err := c.listenUDPProtected(ctx, "0.0.0.0:0", loopback)
+	if err != nil {
+		closeAll()
+		return nil, nil, fmt.Errorf("failed to open the loopback resolvers' socket: %w", err)
+	}
+	if c.log != nil {
+		c.log.Infof("<cyan>The session has loopback resolvers next to others: they send from a socket of their own, unbound to an interface</cyan>")
+	}
+	return conns, loopbackConn, nil
 }
 
 // asyncPlanEncodeWorker chooses runtime targets, applies fan-out policy, encodes
@@ -774,7 +812,7 @@ func (c *Client) buildPlannedOutboundFrames(
 }
 
 // asyncWriterWorker sends already-built DNS packets on the assigned socket.
-func (c *Client) asyncWriterWorker(ctx context.Context, id int, slot *atomic.Pointer[net.UDPConn]) {
+func (c *Client) asyncWriterWorker(ctx context.Context, id int, slot *atomic.Pointer[net.UDPConn], loopbackConn *net.UDPConn) {
 	defer c.asyncWG.Done()
 	c.log.Debugf("\U0001F680 <green>Writer Worker <cyan>#%d</cyan> started</green>", id)
 	var lastDeadline time.Time
@@ -785,6 +823,12 @@ func (c *Client) asyncWriterWorker(ctx context.Context, id int, slot *atomic.Poi
 	if refreshWindow < 250*time.Millisecond {
 		refreshWindow = 250 * time.Millisecond
 	}
+	// neko: what is for a loopback resolver goes out of the socket for those (sessionResolvers), when there is one
+	loopbackLocal := ""
+	if loopbackConn != nil && loopbackConn.LocalAddr() != nil {
+		loopbackLocal = loopbackConn.LocalAddr().String()
+	}
+	var loopbackDeadline time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -811,11 +855,19 @@ func (c *Client) asyncWriterWorker(ctx context.Context, id int, slot *atomic.Poi
 				if frame.addr == nil || len(frame.packet) == 0 {
 					continue
 				}
-				if _, err := conn.WriteToUDP(frame.packet, frame.addr); err == nil {
+				out, outLocal := conn, localAddr
+				if loopbackConn != nil && frame.addr.IP.IsLoopback() {
+					out, outLocal = loopbackConn, loopbackLocal
+					if c.tunnelPacketTimeout > 0 && (loopbackDeadline.IsZero() || now.Add(refreshWindow).After(loopbackDeadline)) {
+						loopbackDeadline = now.Add(c.tunnelPacketTimeout)
+						_ = out.SetWriteDeadline(loopbackDeadline)
+					}
+				}
+				if _, err := out.WriteToUDP(frame.packet, frame.addr); err == nil {
 					c.balancer.TrackResolverSend(
 						frame.packet,
 						frame.addr.String(),
-						localAddr,
+						outLocal,
 						frame.serverKey,
 						now,
 						c.tunnelPacketTimeout,

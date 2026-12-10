@@ -105,6 +105,9 @@ type Client struct {
 	tunnelConns []*net.UDPConn
 	// neko: each RX/TX worker's socket, swapped for a new one when the network changes (rebindTunnelSockets)
 	tunnelSlots []*atomic.Pointer[net.UDPConn]
+	// neko: the socket of the loopback resolvers where the session has some next to others (sessionResolvers);
+	// not swapped on a change of network, bound to no interface
+	loopbackConn *net.UDPConn
 	// neko: the embedding program's word that the network changed (RequestSocketRebind)
 	rebindSignal         chan struct{}
 	plannerQueue         chan plannerTask

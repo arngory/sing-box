@@ -51,28 +51,63 @@ func (c *Client) upstreamControl(network, address, remote string, rc syscall.Raw
 // the embedding program binds them to the uplink as its own sockets are. Its
 // address is the resolver the socket sends to; the session's unconnected
 // sockets, which send to all of its resolvers, get the first active one's
-// (sessionResolver). The app-facing local sockets do not get it. nil: none.
+// (sessionResolvers). The app-facing local sockets do not get it. nil: none.
 func (c *Client) SetSocketControl(control func(network, address string, rc syscall.RawConn) error) {
 	c.socketControl = control
 }
 
-// sessionResolver is the address the session's unconnected sockets are bound
-// for (neko): they send to all of the session's resolvers, and an interface is
-// picked by where a socket sends (a resolver on the LAN of another interface
-// than the default one, on a bridge). The first active resolver's but a
-// loopback or multicast one (no interface is bound for those: the socket would
-// follow the routes, into a TUN); "" (the default interface) where none is
-// left, or where the resolvers lie on different interfaces' networks, which no
-// one binding reaches. Once for all the sockets of a pass (StartAsyncRuntime,
-// rebindTunnelSockets), which take it as listenUDPProtected's remote.
-func (c *Client) sessionResolver() string {
+// sessionResolvers are the addresses the session's unconnected sockets are
+// opened for (neko): remote for the sockets of the RX/TX workers, loopback for
+// the one socket of the loopback resolvers, "" for none. They send to all of
+// the session's resolvers, and an interface is picked by where a socket sends
+// (a resolver on the LAN of another interface than the default one, on a
+// bridge); a socket bound to an interface cannot send to a loopback address,
+// and the embedding program binds none for a loopback remote.
+//
+// remote: all the configured resolvers are loopback (a local stub, a test
+// relay): the first one's, so no interface is bound for the sockets. Otherwise
+// pickSessionResolver's of the active ones: the first active resolver's but a
+// loopback or multicast one; "" (the default interface) where none is left, or
+// where the resolvers lie on different interfaces' networks, which no one
+// binding reaches.
+//
+// loopback: where some configured resolver is loopback next to others, the
+// first one's: the workers send what is for a loopback resolver from a socket
+// of its own (asyncWriterWorker), as the bound ones cannot reach it.
+//
+// Once for all the sockets of a pass (StartAsyncRuntime, rebindTunnelSockets),
+// which take remote as listenUDPProtected's.
+func (c *Client) sessionResolvers() (remote, loopback string) {
 	if c.balancer == nil {
-		return ""
+		return "", ""
 	}
-	return c.pickSessionResolver(c.balancer.ActiveConnections(), snapshotLinks)
+	first, only := loopbackResolver(c.balancer.AllConnections())
+	if only {
+		return first, ""
+	}
+	return c.pickSessionResolver(c.balancer.ActiveConnections(), snapshotLinks), first
 }
 
-// pickSessionResolver is sessionResolver of connections: links lists the
+// loopbackResolver (neko) is the first loopback resolver's address of connections,
+// "" where there is none, and whether the loopback ones are all of them. A
+// resolver that is not an address, or has no address to send to, is no one's.
+func loopbackResolver(connections []Connection) (first string, only bool) {
+	others := false
+	for _, conn := range connections {
+		addr, err := netip.ParseAddr(conn.Resolver)
+		if err != nil || conn.ResolverLabel == "" {
+			continue
+		}
+		if !addr.Unmap().IsLoopback() {
+			others = true
+		} else if first == "" {
+			first = conn.ResolverLabel
+		}
+	}
+	return first, first != "" && !others
+}
+
+// pickSessionResolver is sessionResolvers' remote of connections: links lists the
 // interfaces once, at the first resolver that needs them; each resolver
 // address is looked up once, however many domains it serves.
 func (c *Client) pickSessionResolver(connections []Connection, links func() func(netip.Addr) string) string {
@@ -172,7 +207,7 @@ func (c *Client) rebindTunnelSockets() {
 		return
 	}
 	fresh := make([]*net.UDPConn, 0, len(c.tunnelSlots))
-	remote := c.sessionResolver()
+	remote, _ := c.sessionResolvers()
 	for range c.tunnelSlots {
 		conn, err := c.listenUDPProtected(context.Background(), "0.0.0.0:0", remote)
 		if err != nil {
@@ -229,7 +264,7 @@ func (c *Client) dialUDPResolver(ctx context.Context, resolverLabel string) (*ne
 
 // listenUDPProtected opens an unconnected UDP socket used to exchange tunnel
 // datagrams with upstream resolvers.
-// remote is the address Control has it with (sessionResolver, once for the
+// remote is the address Control has it with (sessionResolvers, once for the
 // pass), "" for address.
 func (c *Client) listenUDPProtected(ctx context.Context, address, remote string) (*net.UDPConn, error) {
 	if remote == "" {
