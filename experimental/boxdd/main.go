@@ -3,6 +3,7 @@ package boxdd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -40,10 +41,14 @@ func Main(options Options) {
 	addedServices = options.Services
 	logFilter = options.LogFilter
 	namesError := applyNames(options.Names)
+	var stderr io.Writer = os.Stderr
+	if logFilter != nil {
+		stderr = filteringWriter{os.Stderr}
+	}
 	logFactory := log.NewDefaultFactory(context.Background(), log.Formatter{
 		BaseTime:      time.Now(),
 		DisableColors: true,
-	}, os.Stderr, "", nil, false)
+	}, stderr, "", nil, false)
 	common.Must(logFactory.Start())
 	log.SetStdLogger(logFactory.Logger())
 	if namesError != nil {

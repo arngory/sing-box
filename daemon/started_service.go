@@ -449,7 +449,7 @@ func (s *StartedService) SubscribeLog(empty *emptypb.Empty, server grpc.ServerSt
 		Messages: common.Map(savedLines, func(it *log.Entry) *Log_Message {
 			return &Log_Message{
 				Level:   LogLevel(it.Level),
-				Message: it.Message,
+				Message: s.keptMessage(it.Message),
 			}
 		}),
 		Reset_: true,
@@ -2144,6 +2144,15 @@ func (s *StartedService) SubscribeNotifications(empty *emptypb.Empty, server grp
 }
 
 func (s *StartedService) mustEmbedUnimplementedStartedServiceServer() {
+}
+
+// keptMessage is a line kept as SubscribeLog sends it: through the filter again, as what it leaves out may have grown
+// since the line was kept (niko).
+func (s *StartedService) keptMessage(message string) string {
+	if s.logFilter != nil {
+		return s.logFilter(message)
+	}
+	return message
 }
 
 func (s *StartedService) WriteMessage(level log.Level, message string) {

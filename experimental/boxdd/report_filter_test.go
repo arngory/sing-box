@@ -21,8 +21,13 @@ func TestNekoReportFilter(t *testing.T) {
 			t.Fatalf("%s: %q", name, got)
 		}
 	}
-	if got := string(filterReportFile(metadataFileName, []byte("hunter2"))); got != "hunter2" {
-		t.Fatalf("metadata: %q", got)
+	for _, name := range []string{metadataFileName, "timeline.jsonl", "events.jsonl", "a.connections.json"} {
+		if got := string(filterReportFile(name, []byte("hunter2"))); got != "<redacted>" {
+			t.Fatalf("%s: %q", name, got)
+		}
+	}
+	if got := string(filterReportFile("a.heap.pb.gz", []byte("hunter2"))); got != "hunter2" {
+		t.Fatalf("a profile: %q", got)
 	}
 
 	reports := filepath.Join(t.TempDir(), "crash_reports")
@@ -33,7 +38,9 @@ func TestNekoReportFilter(t *testing.T) {
 	files := map[string]string{
 		configSnapshotFileName: `{"password": "hunter2"}`,
 		goLogFileName:          "panic near hunter2",
-		metadataFileName:       `{"version": "hunter2-build"}`,
+		metadataFileName:       `{"version": "1"}`,
+		"events.jsonl":         `{"by":{"server":"hunter2:443"}}`,
+		"a.heap.pb.gz":         "hunter2",
 		ownerMarkerFileName:    "u1",
 	}
 	for name, content := range files {
@@ -60,7 +67,7 @@ func TestNekoReportFilter(t *testing.T) {
 		got[filepath.Base(f.Name)] = string(content)
 	}
 	if got[configSnapshotFileName] != `{"password": "<redacted>"}` || got[goLogFileName] != "panic near <redacted>" ||
-		got[metadataFileName] != `{"version": "hunter2-build"}` {
+		got["events.jsonl"] != `{"by":{"server":"<redacted>:443"}}` || got["a.heap.pb.gz"] != "hunter2" {
 		t.Fatalf("exported: %v", got)
 	}
 	// the report itself is left as it was

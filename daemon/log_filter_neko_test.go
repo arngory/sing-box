@@ -36,3 +36,15 @@ func TestNekoLogFilter(t *testing.T) {
 		t.Fatalf("without a filter: %v", saved)
 	}
 }
+
+// The lines kept go through the filter again as SubscribeLog sends them: what it leaves out may have grown since.
+func TestNekoLogFilterSavedLines(t *testing.T) {
+	secret := "first"
+	filter := func(message string) string { return strings.ReplaceAll(message, secret, "<redacted>") }
+	s := NewStartedService(ServiceOptions{Context: context.Background(), LogMaxLines: 10, LogFilter: filter})
+	s.WriteMessage(log.LevelInfo, "dial later.example")
+	secret = "later.example"
+	if message := s.keptMessage(s.SavedLog()[0].Message); message != "dial <redacted>" {
+		t.Fatalf("sent: %q", message)
+	}
+}
