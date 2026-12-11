@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -19,6 +20,7 @@ import (
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/uot"
 )
 
@@ -188,7 +190,13 @@ func (s *writeStream) awaitWrite(t *testing.T) {
 
 // uotPacket is packet i of a test: its number, then filler up to size.
 func uotPacket(i, size int) *buf.Buffer {
-	buffer := buf.NewSize(size)
+	return uotPacketRoom(i, size, uotHeadroom)
+}
+
+// uotPacketRoom is packet i with room in front of it, as the core's copy leaves for a writer's FrontHeadroom.
+func uotPacketRoom(i, size, room int) *buf.Buffer {
+	buffer := buf.NewSize(room + size)
+	buffer.Resize(room, 0)
 	binary.BigEndian.PutUint32(buffer.Extend(4), uint32(i))
 	common.Must(buffer.WriteZeroN(size - 4))
 	return buffer
@@ -532,7 +540,9 @@ func (n *fakeUoTNode) serve() {
 			}
 			serverConn := uot.NewConn(conn, *request)
 			for {
+				// room for the header the echo is written behind (uot.Conn's FrontHeadroom)
 				buffer := buf.New()
+				buffer.Resize(serverConn.FrontHeadroom(), 0)
 				destination, err := serverConn.ReadPacket(buffer)
 				if err != nil {
 					buffer.Release()
@@ -934,5 +944,35 @@ func TestNekoUoTConnectedSource(t *testing.T) {
 	read := awaitRead(t, result)
 	if read.err != nil || read.payload != "query" || read.destination != destination {
 		t.Fatalf("read %q from %s, %v", read.payload, read.destination, read.err)
+	}
+}
+
+// TestNekoUoTHeadroom: uot.Conn writes a packet's header into the room in front of it (sing of 2026-12-06), so the
+// socket asks the core's copy for that room, and a packet of a writer that left none is written whole all the same,
+// as is one that had it.
+func TestNekoUoTHeadroom(t *testing.T) {
+	node := newFakeUoTNode(t)
+	dialer := &uotDialer{address: node.listener.Addr().String()}
+	conn, err := newReopeningUoTConn(context.Background(), logger.NOP(), false, uotTestDestination, dialer.dial(uotTestDestination))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	inner := uot.NewConn(nil, uot.Request{Destination: uotTestDestination})
+	if got, want := N.CalculateFrontHeadroom(conn), inner.FrontHeadroom(); got < want {
+		t.Fatalf("the socket asks for %d bytes of room, uot.Conn writes %d", got, want)
+	}
+	for _, room := range []int{0, 3, uotHeadroom} {
+		buffer := buf.NewSize(room + 64)
+		buffer.Resize(room, 0)
+		payload := fmt.Sprintf("room %d", room)
+		buffer.WriteString(payload)
+		pending := readUoTAsync(conn)
+		if err = conn.WritePacket(buffer, uotTestDestination); err != nil {
+			t.Fatalf("%s: %v", payload, err)
+		}
+		if read := awaitRead(t, pending); read.err != nil || read.payload != payload {
+			t.Fatalf("%s: read %q, %v", payload, read.payload, read.err)
+		}
 	}
 }

@@ -107,6 +107,8 @@ type queuedWrite struct {
 
 var _ N.VectorisedWriter = (*bufferedStreamConn)(nil)
 
+var _ N.FrontHeadroom = (*reopeningUoTConn)(nil)
+
 func newBufferedStreamConn(conn net.Conn) *bufferedStreamConn {
 	return &bufferedStreamConn{
 		Conn:       conn,
@@ -619,12 +621,33 @@ func (c *reopeningUoTConn) checkDestination(destination M.Socksaddr) error {
 	return nil
 }
 
+// uotHeadroom is the most uot.Conn writes in front of a packet (its FrontHeadroom): the length, and the address where
+// the socket is not connected.
+const uotHeadroom = 2 + M.MaxSocksaddrLength
+
+// FrontHeadroom: since sing's uot.Conn of 2026-12-06 (sing-box v1.14.9) a packet's header is written into the
+// buffer in front of it, so the core's copy leaves room there for it, as it does for uot.Conn itself.
+func (c *reopeningUoTConn) FrontHeadroom() int {
+	return uotHeadroom
+}
+
 func (c *reopeningUoTConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	if err := c.checkDestination(destination); err != nil {
 		buffer.Release()
 		return err
 	}
-	// held across a failed write: uot.Conn releases the buffer either way, and a second try needs it
+	// a buffer of a writer that did not ask (FrontHeadroom) is copied behind room for the header: uot.Conn would
+	// panic writing it there
+	if buffer.Start() < uotHeadroom {
+		roomy := buf.NewSize(uotHeadroom + buffer.Len())
+		roomy.Resize(uotHeadroom, 0)
+		common.Must1(roomy.Write(buffer.Bytes()))
+		buffer.Release()
+		buffer = roomy
+	}
+	// held across a failed write: uot.Conn releases the buffer either way, and a second try needs it as it came,
+	// without the header the first try put in front of it
+	start, length := buffer.Start(), buffer.Len()
 	buffer.IncRef()
 	defer func() {
 		buffer.DecRef()
@@ -635,6 +658,7 @@ func (c *reopeningUoTConn) WritePacket(buffer *buf.Buffer, destination M.Socksad
 		if err != nil {
 			return err
 		}
+		buffer.Resize(start, length)
 		err = s.conn.WritePacket(buffer, destination)
 		if err == nil {
 			return nil
