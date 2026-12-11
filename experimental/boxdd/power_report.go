@@ -76,7 +76,7 @@ func (s *desktopService) ReadPowerReport(ctx context.Context, request *OOMReport
 		}
 		files = append(files, &OOMReportFile{
 			Name:    fileName,
-			Content: content,
+			Content: filterReportFile(fileName, content),
 		})
 	}
 	entries, err := os.ReadDir(fullPath)

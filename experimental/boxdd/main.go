@@ -38,6 +38,7 @@ func init() {
 // nothing and is upstream's boxdd.
 func Main(options Options) {
 	addedServices = options.Services
+	logFilter = options.LogFilter
 	namesError := applyNames(options.Names)
 	logFactory := log.NewDefaultFactory(context.Background(), log.Formatter{
 		BaseTime:      time.Now(),

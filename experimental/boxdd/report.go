@@ -193,6 +193,10 @@ func exportReportArchive(reportsDirectory string, name string, userID string, wi
 		os.Remove(filepath.Join(strippedPath, goLogFileName))
 		os.Remove(filepath.Join(strippedPath, nativeLogFileName))
 	}
+	err = filterReportFiles(strippedPath)
+	if err != nil {
+		return nil, err
+	}
 	fileName := name + ".zip"
 	if encrypt {
 		fileName += ".age"

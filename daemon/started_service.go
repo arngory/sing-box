@@ -49,6 +49,7 @@ type StartedService struct {
 	// platform adapter.PlatformInterface
 	handler           PlatformHandler
 	debug             bool
+	logFilter         func(message string) string
 	oomKillerEnabled  bool
 	oomKillerDisabled bool
 	oomMemoryLimit    uint64
@@ -92,6 +93,9 @@ type ServiceOptions struct {
 	OOMKillerEnabled  bool
 	OOMKillerDisabled bool
 	OOMMemoryLimit    uint64
+	// LogFilter, where set, is what a message becomes before the service keeps it, sends it to its subscribers or
+	// writes it as debug output (niko: the redaction of secrets); nil keeps a message as it is
+	LogFilter func(message string) string
 	// WorkingDirectory   string
 	// TempDirectory      string
 	// UserID             int
@@ -105,6 +109,7 @@ func NewStartedService(options ServiceOptions) *StartedService {
 		// platform:                options.Platform,
 		handler:           options.Handler,
 		debug:             options.Debug,
+		logFilter:         options.LogFilter,
 		logLines:          logRing{maxLines: options.LogMaxLines},
 		oomKillerEnabled:  options.OOMKillerEnabled,
 		oomKillerDisabled: options.OOMKillerDisabled,
@@ -2142,6 +2147,9 @@ func (s *StartedService) mustEmbedUnimplementedStartedServiceServer() {
 }
 
 func (s *StartedService) WriteMessage(level log.Level, message string) {
+	if s.logFilter != nil {
+		message = s.logFilter(message)
+	}
 	item := &log.Entry{Level: level, Message: message}
 	s.logAccess.Lock()
 	s.logLines.push(item)

@@ -66,7 +66,7 @@ func (s *desktopService) ReadCrashReport(ctx context.Context, request *CrashRepo
 		}
 		files = append(files, &CrashReportFile{
 			Name:    fileName,
-			Content: string(content),
+			Content: string(filterReportFile(fileName, content)),
 		})
 	}
 	return &CrashReportContent{Files: files}, nil

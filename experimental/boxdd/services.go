@@ -25,6 +25,10 @@ type Options struct {
 	// Names are the daemon's on the system (names.go); the zero value is upstream's.
 	Names    Names
 	Services []Service
+	// LogFilter, where set, is what the core's log becomes before the daemon keeps it or sends it (SubscribeLog), and
+	// what a report's logs and config snapshot become before they are read or exported (niko: the redaction of
+	// secrets, libcore/nikoredact). nil is upstream's: all as it is.
+	LogFilter func(text string) string
 }
 
 // Service is a gRPC service the daemon serves beside its own, through the same listener, credentials and

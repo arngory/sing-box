@@ -71,7 +71,7 @@ func (s *desktopService) ReadOOMReport(ctx context.Context, request *OOMReportRe
 		}
 		files = append(files, &OOMReportFile{
 			Name:    fileName,
-			Content: content,
+			Content: filterReportFile(fileName, content),
 		})
 	}
 	entries, err := os.ReadDir(fullPath)
