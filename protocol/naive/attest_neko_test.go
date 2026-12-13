@@ -235,6 +235,16 @@ func attestBindingOf(pin []byte) []byte {
 
 func attestClient(t *testing.T, pki nekoPKI, port uint16, app *attestApp) adapter.Outbound {
 	t.Helper()
+	outbound := attestUnreferenced(t, pki, port, app)
+	// as an outbound the routes use: it keeps its idle connections (one no route names closes them, and proves on
+	// each flow's demand)
+	outbound.(interface{ SetKeepIdleConnections(bool) }).SetKeepIdleConnections(true)
+	return outbound
+}
+
+// attestUnreferenced: the outbound as the box leaves it, named by no route (the default is direct)
+func attestUnreferenced(t *testing.T, pki nekoPKI, port uint16, app *attestApp) adapter.Outbound {
+	t.Helper()
 	ctx, cancel := context.WithCancel(include.Context(context.Background()))
 	ctx = service.ContextWith[adapter.NikoAttest](ctx, app)
 	instance, err := box.New(box.Options{Context: ctx, Options: option.Options{
@@ -276,9 +286,6 @@ func attestClient(t *testing.T, pki nekoPKI, port uint16, app *attestApp) adapte
 	if !loaded {
 		t.Fatal("no naive-out")
 	}
-	// as an outbound the routes use: it keeps its idle connections (one no route names closes them, and proves on
-	// each flow's demand)
-	outbound.(interface{ SetKeepIdleConnections(bool) }).SetKeepIdleConnections(true)
 	return outbound
 }
 
@@ -450,6 +457,28 @@ func testAttestRefusedProvesAgain(t *testing.T, gap time.Duration) {
 	waitFor("passing flow", func() bool { return attestEcho(t, outbound, "") == nil })
 	if heard := app.heard(); len(heard) != 1 || heard[0] != "attest" {
 		t.Fatal("heard ", heard)
+	}
+}
+
+// An outbound no route names proves on no timer, at start neither (the box says which outbounds keep their idle
+// connections only once it has started); once a route names it, the proof goes at once, not attestRepeat later.
+func TestNekoAttestUnreferencedStart(t *testing.T) {
+	pki := nekoMakePKI(t)
+	app := newAttestApp(t)
+	node := &attestNode{key: &app.key.PublicKey, keyID: app.keyID, binding: attestBindingOf(pki.leafPin)}
+	startAttestNode(t, pki, node)
+	outbound := attestUnreferenced(t, pki, node.port, app)
+	time.Sleep(2 * time.Second)
+	if proofs := node.proofs.Load(); proofs != 0 {
+		t.Fatal("an outbound no route names proved at start: ", proofs)
+	}
+	outbound.(interface{ SetKeepIdleConnections(bool) }).SetKeepIdleConnections(true)
+	deadline := time.Now().Add(15 * time.Second)
+	for node.proofs.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("no proof once a route names the outbound")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

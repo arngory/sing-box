@@ -60,6 +60,9 @@ type Outbound struct {
 	streamAccess sync.Mutex
 	streams      int
 	closeIdle    bool
+	// neko: the reference manager has said whether the outbound keeps its idle connections (it says so only once the
+	// box has started): until then the attest timer counts the outbound as idle
+	keepKnown bool
 	// neko: icmp-v1, nil without the icmp option
 	icmp *nikoicmp.Port
 	// neko: a TCP dial waits for the proxy's answer (the await_dial option)
@@ -418,7 +421,7 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}, func() bool {
 			h.streamAccess.Lock()
 			defer h.streamAccess.Unlock()
-			return h.closeIdle
+			return !h.keepKnown || h.closeIdle
 		})
 		scope.Add(h.attest.Close)
 	}
@@ -590,10 +593,16 @@ func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 
 func (h *Outbound) SetKeepIdleConnections(keep bool) {
 	h.streamAccess.Lock()
+	wasIdle := !h.keepKnown || h.closeIdle
+	h.keepKnown = true
 	h.closeIdle = !keep
 	h.streamAccess.Unlock()
 	if !keep {
 		h.CloseIdleConnections()
+	} else if wasIdle && h.attest != nil {
+		// neko: a route or a group's choice names the outbound now: its timer proof goes at once, not up to
+		// attestRepeat later
+		h.attest.kept()
 	}
 }
 

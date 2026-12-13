@@ -211,8 +211,9 @@ type attester struct {
 	untagged bool
 	// signing: a proof is in the app's signature; a hung one is let go, and no other starts until it is back
 	signing bool
-	// idle: the outbound closes its connections when no stream is open (one that no route or group names): then no
-	// proof on the timer, which would keep a connection that nothing uses, only on a flow's demand
+	// idle: the outbound closes its connections when no stream is open (one that no route or group names), or the box
+	// has not yet said whether it does: then no proof on the timer, which would keep a connection that nothing uses,
+	// only on a flow's demand
 	idle   func() bool
 	pause  pause.Manager
 	paused *list.Element[pause.Callback]
@@ -336,6 +337,20 @@ func (a *attester) proveSoon(ctx context.Context) {
 // networkChanged: the connections are new, the proof goes again at once (§4.1)
 func (a *attester) networkChanged() {
 	a.forget()
+	select {
+	case a.wake <- struct{}{}:
+	default:
+	}
+}
+
+// kept: the outbound left idle (§4.1): the proof goes at once unless one still holds
+func (a *attester) kept() {
+	a.access.Lock()
+	proven := time.Now().Round(0).Before(a.until)
+	a.access.Unlock()
+	if proven {
+		return
+	}
 	select {
 	case a.wake <- struct{}{}:
 	default:
