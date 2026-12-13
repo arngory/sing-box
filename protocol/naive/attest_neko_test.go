@@ -28,6 +28,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/naive"
 	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/service"
 )
@@ -99,6 +100,8 @@ type attestNode struct {
 	unknown bool
 	proofs  atomic.Int32
 	tags    sync.Map // tag -> count
+	// epoch: a proof holds for the epoch it was made in; a new one stands for the node's restart
+	epoch atomic.Int32
 }
 
 type attestConnKey struct{}
@@ -107,6 +110,7 @@ type attestConnState struct {
 	access   sync.Mutex
 	nonce    []byte
 	attested bool
+	epoch    int32
 }
 
 func startAttestNode(t *testing.T, pki nekoPKI, node *attestNode) {
@@ -147,7 +151,7 @@ func (n *attestNode) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state.access.Lock()
-	attested := state.attested
+	attested := state.attested && state.epoch == n.epoch.Load()
 	state.access.Unlock()
 	if tag := r.Header.Get("Niko-App-Set"); tag != "" {
 		if !attested {
@@ -213,6 +217,7 @@ func (n *attestNode) prove(w http.ResponseWriter, r *http.Request, state *attest
 	}
 	state.access.Lock()
 	state.attested = true
+	state.epoch = n.epoch.Load()
 	state.access.Unlock()
 	status(0x00)
 }
@@ -357,6 +362,40 @@ func TestNekoAttestStrictUntagged(t *testing.T) {
 	for len(app.heard()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
+	if heard := app.heard(); len(heard) != 1 || heard[0] != "attest" {
+		t.Fatal("heard ", heard)
+	}
+}
+
+// A proof that no longer holds, with nothing to tell the client (the node restarted, Cronet changed connections
+// quietly): the untagged flow refused with attest makes the outbound prove again, and the next flow passes.
+func TestNekoAttestRefusedProvesAgain(t *testing.T) {
+	defer naive.NekoSetAttestRefusedGap(0)()
+	pki := nekoMakePKI(t)
+	app := newAttestApp(t)
+	node := &attestNode{key: &app.key.PublicKey, keyID: app.keyID, binding: attestBindingOf(pki.leafPin), strict: true}
+	startAttestNode(t, pki, node)
+	outbound := attestClient(t, pki, node.port, app)
+	waitFor := func(what string, done func() bool) {
+		deadline := time.Now().Add(10 * time.Second)
+		for !done() {
+			if time.Now().After(deadline) {
+				t.Fatal("no ", what)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitFor("first proof", func() bool { return node.proofs.Load() >= 1 })
+	if err := attestEcho(t, outbound, ""); err != nil {
+		t.Fatal("an untagged flow, proven: ", err)
+	}
+	node.epoch.Add(1)
+	proofs := node.proofs.Load()
+	if err := attestEcho(t, outbound, ""); err == nil || !strings.Contains(err.Error(), "refused by the node: attest") {
+		t.Fatal("an untagged flow after the node forgot: ", err)
+	}
+	waitFor("proof after the refusal", func() bool { return node.proofs.Load() > proofs })
+	waitFor("passing flow", func() bool { return attestEcho(t, outbound, "") == nil })
 	if heard := app.heard(); len(heard) != 1 || heard[0] != "attest" {
 		t.Fatal("heard ", heard)
 	}

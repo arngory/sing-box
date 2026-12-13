@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"testing"
 	"time"
@@ -154,17 +155,19 @@ func attestProfile(pins ...[]byte) option.NaiveOutboundOptions {
 
 func TestNekoAttestChannel(t *testing.T) {
 	rootKey := repeated(0x99, 32)
-	// kind 1: the profile's pins, less the key of a root
-	binding, exact, bound, err := attestChannel(attestProfile(repeated(0x11, 32), rootKey), "", [][]byte{rootKey})
+	// kind 1: the profile's pins
+	binding, exact, bound, err := attestChannel(attestProfile(repeated(0x11, 32)), "", [][]byte{rootKey})
 	if err != nil || !bound || exact != nil {
 		t.Fatalf("pins: bound %t, exact %t, %v", bound, exact != nil, err)
 	}
 	if want, _ := attestBinding(1, [][]byte{repeated(0x11, 32)}); binding != want {
-		t.Fatal("the root's key went into the binding")
+		t.Fatal("the binding is not of the pins")
 	}
-	// only a root's key pinned: nothing binds
-	if _, _, bound, err = attestChannel(attestProfile(rootKey), "", [][]byte{rootKey}); err != nil || bound {
-		t.Fatalf("a root's key alone: bound %t, %v", bound, err)
+	// a root's key among the pins: Chromium would take a fake node with that CA's certificate, so nothing binds
+	for _, pins := range [][][]byte{{repeated(0x11, 32), rootKey}, {rootKey}} {
+		if _, _, bound, err = attestChannel(attestProfile(pins...), "", [][]byte{rootKey}); !errors.Is(err, errAttestRootPin) || bound {
+			t.Fatalf("a root's key pinned: bound %t, %v", bound, err)
+		}
 	}
 	// kind 2: one own leaf, checked exactly
 	leafPEM, leafDER := testCertificatePEM(t, false)
@@ -183,4 +186,11 @@ func TestNekoAttestChannel(t *testing.T) {
 			t.Errorf("%s: bound %t, %v", name, bound, err)
 		}
 	}
+}
+
+// NekoSetAttestRefusedGap sets how often refused flows may start a proof, for the tests outside the package.
+func NekoSetAttestRefusedGap(gap time.Duration) (restore func()) {
+	old := attestRefusedGap
+	attestRefusedGap = gap
+	return func() { attestRefusedGap = old }
 }

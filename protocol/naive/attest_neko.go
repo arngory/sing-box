@@ -27,6 +27,9 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/common/x/list"
+	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 )
 
 // raycontrol app-attest-v1 on the naive outbound (neko): §4 the proof of a connection, §5 the tag of a flow, §7.3 the
@@ -56,6 +59,8 @@ var (
 	attestRetry = 30 * time.Second
 	// attestWait bounds one proof: the node drops a stream without its frame in 10 s
 	attestWait = 15 * time.Second
+	// attestRefusedGap: refused flows without a tag start a proof at most this often
+	attestRefusedGap = 10 * time.Second
 )
 
 var (
@@ -131,15 +136,19 @@ func (e attestStatusError) Error() string {
 	}
 }
 
-// attestChannel works out the binding of a profile (§4.2): its own pins (kind 1), less any that is the key of a root
-// of the core's lists (a pin of a CA's key would give every node of that CA the same binding); else its one own
-// certificate, a leaf (kind 2), which the client must then check exactly. exact is that certificate's DER, nil for
-// kind 1. ok is false for a profile with neither: app-attest is off for it.
+// errAttestRootPin: a pin of the profile is the key of a root of the core's lists. Chromium takes a pin that
+// matches any key of the chain, so a fake node with that CA's certificate passes the pins; leaving the pin out of the
+// binding would give it the real node's binding. The profile is refused for app-attest instead (§4.2).
+var errAttestRootPin = E.New("attest: a pin of the profile is a root's key, it binds nothing")
+
+// attestChannel works out the binding of a profile (§4.2): its own pins (kind 1); else its one own certificate, a
+// leaf (kind 2), which the client must then check exactly. exact is that certificate's DER, nil for kind 1. ok is
+// false for a profile with neither, or with a pin that is a root's key (errAttestRootPin): app-attest is off for it.
 func attestChannel(options option.NaiveOutboundOptions, roots string, rootKeys [][]byte) (binding [sha256.Size]byte, exact []byte, ok bool, err error) {
-	var pins [][]byte
-	for _, pin := range options.TLS.CertificatePublicKeySHA256 {
-		if !slices.ContainsFunc(rootKeys, func(key []byte) bool { return bytes.Equal(key, pin) }) {
-			pins = append(pins, pin)
+	pins := [][]byte(options.TLS.CertificatePublicKeySHA256)
+	for _, pin := range pins {
+		if slices.ContainsFunc(rootKeys, func(key []byte) bool { return bytes.Equal(key, pin) }) {
+			return binding, nil, false, errAttestRootPin
 		}
 	}
 	if len(pins) > 0 {
@@ -170,11 +179,13 @@ func attestChannel(options option.NaiveOutboundOptions, roots string, rootKeys [
 // outbound's state "for now": a flow with a tag that lands in a connection not proven gets attest-required, and the
 // outbound proves again and repeats the flow once.
 type attester struct {
-	ctx          context.Context
-	cancel       context.CancelFunc
-	logger       logger.ContextLogger
-	outbound     string
-	client       *cronet.NaiveClient
+	ctx      context.Context
+	cancel   context.CancelFunc
+	logger   logger.ContextLogger
+	outbound string
+	// dial opens the proof stream as one of the outbound's streams: counted, so that closing idle connections
+	// does not cut it, and keeping its session, so that its end does not close the connection it proved
+	dial         func(ctx context.Context) (net.Conn, error)
 	app          adapter.NikoAttest
 	nodeID       [16]byte
 	nodeIDHex    string
@@ -183,13 +194,21 @@ type attester struct {
 	wake         chan struct{}
 
 	access sync.Mutex
-	until  time.Time
-	flight *attestFlight
+	// until is on the wall clock: the monotonic one stands still while the device sleeps (§4.1)
+	until time.Time
+	// generation goes up with forget: a proof that began before it says nothing of the connections after
+	generation uint64
+	flight     *attestFlight
+	// started: when the last proof began, so that refusals of flows do not start one proof each
+	started time.Time
+	pause   pause.Manager
+	paused  *list.Element[pause.Callback]
 }
 
 type attestFlight struct {
-	done chan struct{}
-	err  error
+	generation uint64
+	done       chan struct{}
+	err        error
 }
 
 func newAttester(ctx context.Context, logger logger.ContextLogger, outbound string, options *option.NaiveAttestOptions, binding [sha256.Size]byte, app adapter.NikoAttest) (*attester, error) {
@@ -212,13 +231,25 @@ func newAttester(ctx context.Context, logger logger.ContextLogger, outbound stri
 	}, nil
 }
 
-func (a *attester) start(client *cronet.NaiveClient) {
-	a.client = client
+func (a *attester) start(dial func(ctx context.Context) (net.Conn, error)) {
+	a.dial = dial
+	a.pause = service.FromContext[pause.Manager](a.ctx)
+	if a.pause != nil {
+		// the device or its network wakes: the connections may be new, and the timer stood still
+		a.paused = a.pause.RegisterCallback(func(event int) {
+			if event == pause.EventDeviceWake || event == pause.EventNetworkWake {
+				a.networkChanged()
+			}
+		})
+	}
 	go a.loop()
 }
 
 func (a *attester) Close() error {
 	a.cancel()
+	if a.paused != nil {
+		a.pause.UnregisterCallback(a.paused)
+	}
 	return nil
 }
 
@@ -226,14 +257,26 @@ func (a *attester) Close() error {
 func (a *attester) attested() bool {
 	a.access.Lock()
 	defer a.access.Unlock()
-	return time.Now().Before(a.until)
+	return time.Now().Round(0).Before(a.until)
 }
 
 // forget drops the proof: a new network, or attest-required from the node
 func (a *attester) forget() {
 	a.access.Lock()
 	a.until = time.Time{}
+	a.generation++
 	a.access.Unlock()
+}
+
+// refused: the node refused a flow without a tag for want of a proof (attest or attest-required, §7.3). The
+// connection is not proven, so the outbound proves again, at most once in attestRefusedGap.
+func (a *attester) refused() {
+	a.access.Lock()
+	recent := time.Since(a.started) < attestRefusedGap
+	a.access.Unlock()
+	if !recent {
+		a.networkChanged()
+	}
 }
 
 // networkChanged: the connections are new, the proof goes again at once (§4.1)
@@ -266,34 +309,47 @@ func (a *attester) loop() {
 	}
 }
 
-// prove runs one proof, or waits for the one already running: one proof stream at a time (§4.1).
+// prove runs one proof, or waits for the one already running: one proof stream at a time (§4.1). A proof that
+// began before the last forget is waited out, not joined: it may end well over a connection that is gone. The wait
+// is bounded: the app's signature has no time limit of its own.
 func (a *attester) prove(ctx context.Context) error {
-	a.access.Lock()
-	flight := a.flight
-	if flight == nil {
-		flight = &attestFlight{done: make(chan struct{})}
-		a.flight = flight
-		go func() {
-			proveCtx, cancel := context.WithTimeout(a.ctx, attestWait)
-			flight.err = a.proveOnce(proveCtx)
-			cancel()
-			a.access.Lock()
-			a.flight = nil
-			a.access.Unlock()
-			close(flight.done)
-		}()
-	}
-	a.access.Unlock()
-	select {
-	case <-flight.done:
-		return flight.err
-	case <-ctx.Done():
-		return ctx.Err()
+	wait := time.NewTimer(attestWait)
+	defer wait.Stop()
+	for {
+		a.access.Lock()
+		flight := a.flight
+		stale := flight != nil && flight.generation != a.generation
+		if flight == nil {
+			flight = &attestFlight{generation: a.generation, done: make(chan struct{})}
+			a.flight = flight
+			a.started = time.Now()
+			go func() {
+				proveCtx, cancel := context.WithTimeout(a.ctx, attestWait)
+				flight.err = a.proveOnce(proveCtx, flight.generation)
+				cancel()
+				a.access.Lock()
+				a.flight = nil
+				a.access.Unlock()
+				close(flight.done)
+			}()
+		}
+		a.access.Unlock()
+		select {
+		case <-flight.done:
+			if stale {
+				continue
+			}
+			return flight.err
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wait.C:
+			return E.New("attest: no proof in ", attestWait)
+		}
 	}
 }
 
-func (a *attester) proveOnce(ctx context.Context) error {
-	conn, err := a.client.DialEarly(ctx, M.Socksaddr{Fqdn: attestName})
+func (a *attester) proveOnce(ctx context.Context, generation uint64) error {
+	conn, err := a.dial(adapter.ContextWithKeepSession(ctx))
 	if err != nil {
 		return E.Cause(err, "attest: open the proof stream")
 	}
@@ -339,7 +395,9 @@ func (a *attester) proveOnce(ctx context.Context) error {
 		return attestStatusError(status[0])
 	}
 	a.access.Lock()
-	a.until = time.Now().Add(attestHold)
+	if a.generation == generation {
+		a.until = time.Now().Round(0).Add(attestHold)
+	}
 	a.access.Unlock()
 	return nil
 }

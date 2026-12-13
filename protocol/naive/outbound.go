@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
@@ -248,6 +249,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			certificate.StorePublicKeyHashes(C.CertificateStoreMozilla, libraryAnchors())...)
 		binding, exact, bound, err := attestChannel(options, trustedRootCertificates, rootKeys)
 		switch {
+		case errors.Is(err, errAttestRootPin):
+			logger.Warn(err, ": the profile stays unattested")
 		case err != nil:
 			return nil, err
 		case app == nil:
@@ -345,7 +348,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			Version: uotOptions.Version,
 		}
 	}
-	if options.UDPDatagram {
+	if options.UDPDatagram && attest != nil {
+		// datagrams go over an engine of their own, whose connections no proof reaches: UDP stays on UoT, over the
+		// proven connections, under app-attest (app-attest-client.md §4.1)
+		logger.Info("attest: udp_datagram off, UDP goes over UDP over TCP")
+	} else if options.UDPDatagram {
 		if naiveOutbound.uotClient == nil {
 			return nil, E.New("udp_datagram needs udp_over_tcp: UDP goes that way until the probe and after a refusal")
 		}
@@ -405,7 +412,9 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		scope.Add(h.icmp.Close)
 	}
 	if h.attest != nil {
-		h.attest.start(h.client)
+		h.attest.start(func(ctx context.Context) (net.Conn, error) {
+			return h.dialStream(ctx, M.Socksaddr{Fqdn: attestName}, nil)
+		})
 		scope.Add(h.attest.Close)
 	}
 	h.logger.Info("NaiveProxy started, version: ", h.client.Engine().Version())
@@ -435,7 +444,11 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		}
 		checked := &statusConn{Conn: conn, ctx: ctx, logger: h.logger, headers: stream.WaitForHeadersContext, ack: h.awaitDial}
 		if h.attest != nil {
-			checked.onRefused = func(value string) { h.attest.app.AttestRefused(h.Tag(), value, false) }
+			checked.onRefused = func(value string) {
+				// the connection is not proven: prove it again, then tell the app (§7.3)
+				h.attest.refused()
+				h.attest.app.AttestRefused(h.Tag(), value, false)
+			}
 		}
 		if h.awaitDial {
 			// the dial's outcome at the destination before the connection is handed out (neko)

@@ -644,6 +644,11 @@ func (d *datagramClient) watch(ctx context.Context, conn datagramConn, generatio
 			d.refuse(generation, F.ToString("the node refused ", inARow, " UDP requests in a row, the last ", status), true)
 		}
 		return
+	case err == nil && status == 403 && headerValue(headers, refusedHeader) != "":
+		// the node refused this socket for its own reason (app-attest-v1 §7.1: never a reason to leave datagrams)
+		d.logger.WarnContext(ctx, "naive: the node refused a UDP request (", status, ", ", headerValue(headers, refusedHeader), ")")
+		conn.Close()
+		return
 	case err == nil:
 		// the site's answer: the service's flag is off or the node is old
 		d.refuse(generation, "the node answered "+F.ToString(status), false)
