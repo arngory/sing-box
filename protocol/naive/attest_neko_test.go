@@ -252,7 +252,8 @@ func attestClient(t *testing.T, pki nekoPKI, port uint16, app *attestApp) adapte
 					Certificate:                badoption.Listable[string]{pki.caPEM},
 					CertificatePublicKeySHA256: badoption.Listable[[]byte]{pki.leafPin},
 				}},
-				Attest: &option.NaiveAttestOptions{NodeID: attestTestNode, ListsVersion: 7},
+				// unattested deny: flows without a tag prove first
+				Attest: &option.NaiveAttestOptions{NodeID: attestTestNode, ListsVersion: 7, UnattestedDeny: true},
 			},
 		}},
 	}})

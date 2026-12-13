@@ -207,7 +207,11 @@ type attester struct {
 	started  time.Time
 	failed   time.Time
 	deferred bool
-	// idle: the outbound closes its connections when no stream is open (a member of a group not chosen): then no
+	// untagged: flows without a tag need a proof (the subscription's unattested deny, or a refusal of the node)
+	untagged bool
+	// signing: a proof is in the app's signature; a hung one is let go, and no other starts until it is back
+	signing bool
+	// idle: the outbound closes its connections when no stream is open (one that no route or group names): then no
 	// proof on the timer, which would keep a connection that nothing uses, only on a flow's demand
 	idle   func() bool
 	pause  pause.Manager
@@ -236,6 +240,7 @@ func newAttester(ctx context.Context, logger logger.ContextLogger, outbound stri
 		nodeIDHex:    strings.ToLower(options.NodeID),
 		binding:      binding,
 		listsVersion: options.ListsVersion,
+		untagged:     options.UnattestedDeny,
 		wake:         make(chan struct{}, 1),
 	}, nil
 }
@@ -283,6 +288,8 @@ func (a *attester) forget() {
 // sets the proof for its end rather than being dropped.
 func (a *attester) refused() {
 	a.access.Lock()
+	a.untagged = true
+	refusedAt := time.Now()
 	left := attestRefusedGap - time.Since(a.started)
 	if left <= 0 {
 		a.access.Unlock()
@@ -298,8 +305,10 @@ func (a *attester) refused() {
 	time.AfterFunc(left, func() {
 		a.access.Lock()
 		a.deferred = false
+		// a proof that began after the refusal has answered it already
+		answered := a.started.After(refusedAt)
 		a.access.Unlock()
-		if a.ctx.Err() == nil {
+		if !answered && a.ctx.Err() == nil {
 			a.networkChanged()
 		}
 	})
@@ -310,7 +319,9 @@ func (a *attester) refused() {
 // After a failed proof the flow goes as it is until the gap is over.
 func (a *attester) proveSoon(ctx context.Context) {
 	a.access.Lock()
-	skip := time.Now().Round(0).Before(a.until) || time.Since(a.failed) < attestRefusedGap
+	// not needed, proven, failed of late, or a proof under way longer than a flow without a tag waits for one
+	skip := !a.untagged || time.Now().Round(0).Before(a.until) || time.Since(a.failed) < attestRefusedGap ||
+		a.flight != nil && time.Since(a.started) > attestUntaggedWait
 	a.access.Unlock()
 	if skip {
 		return
@@ -373,7 +384,21 @@ func (a *attester) prove(ctx context.Context) error {
 			go func() {
 				proveCtx, cancel := context.WithTimeout(a.ctx, attestWait)
 				result := make(chan error, 1)
-				go func() { result <- a.proveOnce(proveCtx, flight.generation) }()
+				a.access.Lock()
+				signing := a.signing
+				a.signing = true
+				a.access.Unlock()
+				if signing {
+					result <- E.New("attest: the last proof's signature has not come back")
+				} else {
+					go func() {
+						err := a.proveOnce(proveCtx, flight.generation)
+						a.access.Lock()
+						a.signing = false
+						a.access.Unlock()
+						result <- err
+					}()
+				}
 				select {
 				case flight.err = <-result:
 				case <-proveCtx.Done():
@@ -397,6 +422,15 @@ func (a *attester) prove(ctx context.Context) error {
 			if stale {
 				continue
 			}
+			if flight.err == nil {
+				a.access.Lock()
+				current := a.generation == flight.generation
+				a.access.Unlock()
+				if !current {
+					// the connections went (forget) while it ran: it proved none of the new ones
+					continue
+				}
+			}
 			return flight.err
 		case <-ctx.Done():
 			return ctx.Err()
@@ -412,6 +446,9 @@ func (a *attester) proveOnce(ctx context.Context, generation uint64) error {
 		return E.Cause(err, "attest: open the proof stream")
 	}
 	defer conn.Close()
+	// the stream goes with the proof's time, though the app's signature may hang
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 	stream, isStream := upstreamOf[*cronet.BidirectionalConn](conn)
 	if !isStream {
 		return E.New("attest: no stream under the connection")

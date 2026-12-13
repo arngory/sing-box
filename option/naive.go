@@ -66,4 +66,7 @@ type NaiveAttestOptions struct {
 	NodeID string `json:"node_id"`
 	// ListsVersion: the version of the lists manifest the flows' sets come from (Niko-Lists-Version), 0 for none
 	ListsVersion uint64 `json:"lists_version,omitempty"`
+	// UnattestedDeny: the subscription's unattested is deny, so a flow without a tag in a connection not proven is
+	// refused: such a flow proves first (app-attest-v1 §3.1)
+	UnattestedDeny bool `json:"unattested_deny,omitempty"`
 }

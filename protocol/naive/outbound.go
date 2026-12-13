@@ -652,6 +652,10 @@ type naiveDialer Outbound
 // a read of cronet's stream is a trip to Chromium's network thread, and uot.Conn reads a packet in several small ones;
 // a write is one too, and the next waits for it (neko, uot_neko.go).
 func (d *naiveDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if d.attest != nil {
+		// UoT's streams are flows without a tag too (app-attest-v1 §3.1)
+		d.attest.proveSoon(ctx)
+	}
 	conn, err := (*Outbound)(d).dialStream(ctx, destination, nil)
 	if err != nil {
 		return nil, err
