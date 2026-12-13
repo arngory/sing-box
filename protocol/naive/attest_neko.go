@@ -343,10 +343,10 @@ func (a *attester) networkChanged() {
 	}
 }
 
-// kept: the outbound left idle (§4.1): the proof goes at once unless one still holds
+// kept: the outbound left idle (§4.1): the proof goes at once unless one still holds or is under way
 func (a *attester) kept() {
 	a.access.Lock()
-	proven := time.Now().Round(0).Before(a.until)
+	proven := time.Now().Round(0).Before(a.until) || a.flight != nil && a.flight.generation == a.generation
 	a.access.Unlock()
 	if proven {
 		return
