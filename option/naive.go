@@ -53,4 +53,17 @@ type NaiveOutboundOptions struct {
 	// has the socket, which is its own as without the option. reorder_initial needs every datagram to pass through
 	// the core, so the socket Chromium gets is then a pipe to the core's: a copy a datagram each way
 	UDPDesync *UDPDesyncOptions `json:"udp_desync,omitempty"`
+	// neko: raycontrol app-attest-v1 (the node's subscription has attest): the outbound proves its connections with
+	// the device key the app registered at the node (adapter.NikoAttest in the context) and sends the app set of a
+	// flow's rule (route option niko_app_set) in an attested connection. The channel binding comes from the
+	// profile's own pins (kind 1) or its one own certificate (kind 2, then checked exactly); a profile with neither
+	// stays unattested. insecure_concurrency is taken as 1: a proof holds for one pool of connections
+	Attest *NaiveAttestOptions `json:"attest,omitempty"`
+}
+
+type NaiveAttestOptions struct {
+	// NodeID: the node's ID, 32 hex digits (the subscription's node_id), signed into every proof
+	NodeID string `json:"node_id"`
+	// ListsVersion: the version of the lists manifest the flows' sets come from (Niko-Lists-Version), 0 for none
+	ListsVersion uint64 `json:"lists_version,omitempty"`
 }

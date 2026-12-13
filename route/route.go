@@ -686,6 +686,9 @@ match:
 				metadata.TLSSpoof = routeOptions.TLSSpoof
 				metadata.TLSSpoofMethod = routeOptions.TLSSpoofMethod
 			}
+			if routeOptions.NikoAppSet != "" {
+				metadata.NikoAppSet = routeOptions.NikoAppSet
+			}
 		}
 		switch action := currentRule.Action().(type) {
 		case *R.RuleActionSniff:

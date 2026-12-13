@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -26,6 +27,11 @@ type statusConn struct {
 	refused atomic.Pointer[statusError]
 	// the CONNECT asked for an answer after the server's dial (niko-ack: 1): a 502 or a 504 is the destination's
 	ack bool
+	// a flow with an app set's tag (app-attest-v1 §5): await waits for the answer to its limit, never hands the
+	// connection over before it
+	mustAnswer bool
+	// hears of a 403 with Niko-Refused attest or attest-required, nil for none
+	onRefused func(value string)
 }
 
 // ackHeader asks a server for its answer after it has dialed the destination, and in a 502 names why the dial
@@ -42,6 +48,33 @@ var awaitLimit = 15 * time.Second
 var awaitFallback = 4 * time.Second
 
 type statusError struct{ error }
+
+// raycontrol app-attest-v1 §7.3: a 403 of the node names why in Niko-Refused
+const (
+	refusedHeader         = "niko-refused"
+	refusedAttestRequired = "attest-required"
+	refusedAttest         = "attest"
+)
+
+// attestRefusal is a 403 of the node with Niko-Refused: attest-required, attest or policy.
+type attestRefusal struct{ value string }
+
+func (e *attestRefusal) Error() string { return "refused by the node: " + e.value }
+
+// attestReported: the refusals the app hears of; policy is a rule's, and the app does nothing on it
+func attestReported(value string) bool {
+	return value == refusedAttest || value == refusedAttestRequired
+}
+
+// headerOf is a field of an answer whatever the case of its name
+func headerOf(headers map[string]string, name string) string {
+	for key, value := range headers {
+		if strings.EqualFold(key, name) {
+			return value
+		}
+	}
+	return ""
+}
 
 // statusWait bounds a look at headers a read has already passed: they are there, or the stream is over.
 const statusWait = time.Second
@@ -78,6 +111,15 @@ func (c *statusConn) refusal(headers map[string]string) error {
 		return nil
 	}
 	var err error
+	if refused := headerOf(headers, refusedHeader); status == "403" && refused != "" {
+		// app-attest-v1 §7.3: attest-required, attest or policy; the first two the app hears of
+		refused = strings.ToLower(strings.TrimSpace(refused))
+		if c.onRefused != nil && attestReported(refused) {
+			c.onRefused(refused)
+		}
+		c.refused.Store(&statusError{&attestRefusal{value: refused}})
+		return &attestRefusal{value: refused}
+	}
 	if c.ack {
 		switch {
 		case status == "502" && headers[ackHeader] == "refused":
@@ -106,8 +148,8 @@ func (c *statusConn) await(ctx context.Context) error {
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(limit) {
 		limit = deadline
 	}
-	wait, handOver := time.Now().Add(awaitFallback), true
-	if !wait.Before(limit) {
+	wait, handOver := time.Now().Add(awaitFallback), !c.mustAnswer
+	if c.mustAnswer || !wait.Before(limit) {
 		wait, handOver = limit, false
 	}
 	waitCtx, cancel := context.WithDeadline(ctx, wait)

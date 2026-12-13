@@ -181,6 +181,10 @@ type RawRouteOptionsActionOptions struct {
 	TCPDesync                *TCPDesyncOptions  `json:"tcp_desync,omitempty"`
 	TLSSpoof                 string             `json:"tls_spoof,omitempty"`
 	TLSSpoofMethod           string             `json:"tls_spoof_method,omitempty" enum:"wrong-sequence,wrong-checksum,wrong-ack,wrong-md5,wrong-timestamp"`
+
+	// neko: the tag of the app set whose rule sent the flow (raycontrol app-attest-v1 §5): naive sends it as
+	// Niko-App-Set in an attested connection
+	NikoAppSet string `json:"niko_app_set,omitempty"`
 }
 
 type FallbackDelayCompat badoption.Duration

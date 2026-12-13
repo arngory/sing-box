@@ -1,0 +1,396 @@
+//go:build with_naive_outbound
+
+package naive
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sagernet/cronet-go"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+)
+
+// raycontrol app-attest-v1 on the naive outbound (neko): §4 the proof of a connection, §5 the tag of a flow, §7.3 the
+// node's refusals.
+
+const (
+	// attestName: the service name of the proof stream, as icmp.niko.arpa is icmp-v1's (§4.1)
+	attestName         = "attest.niko.arpa"
+	attestNonceHeader  = "niko-attest-nonce"
+	appSetHeader       = "Niko-App-Set"
+	listsVersionHeader = "Niko-Lists-Version"
+
+	attestFrameVersion = 1
+	attestNonceSize    = 32
+	attestKeyIDSize    = 32
+	attestMinSignature = 8
+	attestMaxSignature = 72
+	attestMaxSet       = 8
+)
+
+var (
+	// attestHold: a proof holds 9 minutes from its success, at an exit and at a relay alike (§4.1)
+	attestHold = 9 * time.Minute
+	// attestRepeat: the proof again at half of that, within the same connection
+	attestRepeat = 4 * time.Minute
+	// attestRetry: after a failed proof, the next try
+	attestRetry = 30 * time.Second
+	// attestWait bounds one proof: the node drops a stream without its frame in 10 s
+	attestWait = 15 * time.Second
+)
+
+var (
+	attestMessagePrefix = []byte("app-attest-v1\x00")
+	attestBindingPrefix = []byte("app-attest-v1 binding\x00")
+)
+
+// attestBinding is binding(kind, S) of §4.2: SHA-256 over the prefix, kind, n and the n values of S, each 32 bytes,
+// in ascending byte order without repeats, 1 ≤ n ≤ 8.
+func attestBinding(kind byte, set [][]byte) ([sha256.Size]byte, error) {
+	values := make([][]byte, 0, len(set))
+	for _, value := range set {
+		if len(value) != sha256.Size {
+			return [sha256.Size]byte{}, E.New("attest: a value of the binding is not 32 bytes")
+		}
+		values = append(values, value)
+	}
+	slices.SortFunc(values, bytes.Compare)
+	values = slices.CompactFunc(values, bytes.Equal)
+	if len(values) == 0 || len(values) > attestMaxSet {
+		return [sha256.Size]byte{}, E.New("attest: ", len(values), " values for the binding, 1 to 8 are taken")
+	}
+	hash := sha256.New()
+	hash.Write(attestBindingPrefix)
+	hash.Write([]byte{kind, byte(len(values))})
+	for _, value := range values {
+		hash.Write(value)
+	}
+	return [sha256.Size]byte(hash.Sum(nil)), nil
+}
+
+// attestMessage is what the device key signs (§4.2): the prefix, the nonce, the ID of the node that gave it and the
+// binding.
+func attestMessage(nonce []byte, nodeID [16]byte, binding [sha256.Size]byte) []byte {
+	message := make([]byte, 0, len(attestMessagePrefix)+len(nonce)+len(nodeID)+len(binding))
+	message = append(message, attestMessagePrefix...)
+	message = append(message, nonce...)
+	message = append(message, nodeID[:]...)
+	return append(message, binding[:]...)
+}
+
+// attestFrame is the client's frame (§4.2): version, the key's ID, the signature's length (u16, big endian) and the
+// signature.
+func attestFrame(keyID []byte, signature []byte) ([]byte, error) {
+	if len(keyID) != attestKeyIDSize {
+		return nil, E.New("attest: a key ID of ", len(keyID), " bytes")
+	}
+	if len(signature) < attestMinSignature || len(signature) > attestMaxSignature {
+		return nil, E.New("attest: a signature of ", len(signature), " bytes")
+	}
+	frame := make([]byte, 0, 1+attestKeyIDSize+2+len(signature))
+	frame = append(frame, attestFrameVersion)
+	frame = append(frame, keyID...)
+	frame = binary.BigEndian.AppendUint16(frame, uint16(len(signature)))
+	return append(frame, signature...), nil
+}
+
+// attestStatusError is a status byte of the node other than 0x00 (§4.2).
+type attestStatusError byte
+
+func (e attestStatusError) Error() string {
+	switch e {
+	case 0x01:
+		return "attest: the node does not know the key"
+	case 0x02:
+		return "attest: the signature does not hold"
+	case 0x03:
+		return "attest: the key's verdict no longer fits the node's settings"
+	case 0x04:
+		return "attest: the node could not read the frame"
+	default:
+		return "attest: an unknown status " + strconv.Itoa(int(e))
+	}
+}
+
+// attestChannel works out the binding of a profile (§4.2): its own pins (kind 1), less any that is the key of a root
+// of the core's lists (a pin of a CA's key would give every node of that CA the same binding); else its one own
+// certificate, a leaf (kind 2), which the client must then check exactly. exact is that certificate's DER, nil for
+// kind 1. ok is false for a profile with neither: app-attest is off for it.
+func attestChannel(options option.NaiveOutboundOptions, roots string, rootKeys [][]byte) (binding [sha256.Size]byte, exact []byte, ok bool, err error) {
+	var pins [][]byte
+	for _, pin := range options.TLS.CertificatePublicKeySHA256 {
+		if !slices.ContainsFunc(rootKeys, func(key []byte) bool { return bytes.Equal(key, pin) }) {
+			pins = append(pins, pin)
+		}
+	}
+	if len(pins) > 0 {
+		binding, err = attestBinding(1, pins)
+		return binding, nil, err == nil, err
+	}
+	if roots == "" {
+		return binding, nil, false, nil
+	}
+	block, rest := pem.Decode([]byte(roots))
+	if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) > 0 {
+		// not one certificate: a list of roots, which binds nothing
+		return binding, nil, false, nil
+	}
+	certificate, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return binding, nil, false, E.Cause(err, "attest: the profile's certificate")
+	}
+	if certificate.IsCA {
+		return binding, nil, false, nil
+	}
+	sum := sha256.Sum256(block.Bytes)
+	binding, err = attestBinding(2, [][]byte{sum[:]})
+	return binding, block.Bytes, err == nil, err
+}
+
+// attester proves the outbound's connections. Cronet shows no connection's bounds (§4.1), so the proof is the
+// outbound's state "for now": a flow with a tag that lands in a connection not proven gets attest-required, and the
+// outbound proves again and repeats the flow once.
+type attester struct {
+	ctx          context.Context
+	cancel       context.CancelFunc
+	logger       logger.ContextLogger
+	outbound     string
+	client       *cronet.NaiveClient
+	app          adapter.NikoAttest
+	nodeID       [16]byte
+	nodeIDHex    string
+	binding      [sha256.Size]byte
+	listsVersion uint64
+	wake         chan struct{}
+
+	access sync.Mutex
+	until  time.Time
+	flight *attestFlight
+}
+
+type attestFlight struct {
+	done chan struct{}
+	err  error
+}
+
+func newAttester(ctx context.Context, logger logger.ContextLogger, outbound string, options *option.NaiveAttestOptions, binding [sha256.Size]byte, app adapter.NikoAttest) (*attester, error) {
+	nodeID, err := hex.DecodeString(options.NodeID)
+	if err != nil || len(nodeID) != 16 {
+		return nil, E.New("attest: node_id is not 32 hex digits")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	return &attester{
+		ctx:          ctx,
+		cancel:       cancel,
+		logger:       logger,
+		outbound:     outbound,
+		app:          app,
+		nodeID:       [16]byte(nodeID),
+		nodeIDHex:    strings.ToLower(options.NodeID),
+		binding:      binding,
+		listsVersion: options.ListsVersion,
+		wake:         make(chan struct{}, 1),
+	}, nil
+}
+
+func (a *attester) start(client *cronet.NaiveClient) {
+	a.client = client
+	go a.loop()
+}
+
+func (a *attester) Close() error {
+	a.cancel()
+	return nil
+}
+
+// attested: a proof that holds now
+func (a *attester) attested() bool {
+	a.access.Lock()
+	defer a.access.Unlock()
+	return time.Now().Before(a.until)
+}
+
+// forget drops the proof: a new network, or attest-required from the node
+func (a *attester) forget() {
+	a.access.Lock()
+	a.until = time.Time{}
+	a.access.Unlock()
+}
+
+// networkChanged: the connections are new, the proof goes again at once (§4.1)
+func (a *attester) networkChanged() {
+	a.forget()
+	select {
+	case a.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (a *attester) loop() {
+	next := time.Duration(0)
+	for {
+		timer := time.NewTimer(next)
+		select {
+		case <-a.ctx.Done():
+			timer.Stop()
+			return
+		case <-a.wake:
+			timer.Stop()
+		case <-timer.C:
+		}
+		if err := a.prove(a.ctx); err != nil {
+			a.logger.Debug("attest: ", err)
+			next = attestRetry
+		} else {
+			next = attestRepeat
+		}
+	}
+}
+
+// prove runs one proof, or waits for the one already running: one proof stream at a time (§4.1).
+func (a *attester) prove(ctx context.Context) error {
+	a.access.Lock()
+	flight := a.flight
+	if flight == nil {
+		flight = &attestFlight{done: make(chan struct{})}
+		a.flight = flight
+		go func() {
+			proveCtx, cancel := context.WithTimeout(a.ctx, attestWait)
+			flight.err = a.proveOnce(proveCtx)
+			cancel()
+			a.access.Lock()
+			a.flight = nil
+			a.access.Unlock()
+			close(flight.done)
+		}()
+	}
+	a.access.Unlock()
+	select {
+	case <-flight.done:
+		return flight.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (a *attester) proveOnce(ctx context.Context) error {
+	conn, err := a.client.DialEarly(ctx, M.Socksaddr{Fqdn: attestName})
+	if err != nil {
+		return E.Cause(err, "attest: open the proof stream")
+	}
+	defer conn.Close()
+	stream, isStream := upstreamOf[*cronet.BidirectionalConn](conn)
+	if !isStream {
+		return E.New("attest: no stream under the connection")
+	}
+	headers, err := stream.WaitForHeadersContext(ctx)
+	if err != nil {
+		return E.Cause(err, "attest: no answer to the proof stream")
+	}
+	if status := headers[":status"]; status != "200" {
+		return E.New("attest: the node answered ", status, " to the proof stream")
+	}
+	nonce, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(strings.TrimSpace(headerValue(headers, attestNonceHeader)), "="))
+	if err != nil || len(nonce) != attestNonceSize {
+		return E.New("attest: no nonce of 32 bytes in the answer")
+	}
+	keyID, signature, err := a.app.AttestSign(a.nodeIDHex, attestMessage(nonce, a.nodeID, a.binding))
+	if err != nil {
+		return E.Cause(err, "attest: sign")
+	}
+	frame, err := attestFrame(keyID, signature)
+	if err != nil {
+		return err
+	}
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+		conn.SetDeadline(deadline)
+	}
+	if _, err = conn.Write(frame); err != nil {
+		return E.Cause(err, "attest: write the frame")
+	}
+	var status [1]byte
+	if _, err = io.ReadFull(conn, status[:]); err != nil {
+		return E.Cause(err, "attest: read the status")
+	}
+	if status[0] != 0x00 {
+		if status[0] == 0x01 || status[0] == 0x03 {
+			// the key is unknown to the exit, or its verdict no longer fits: the app registers again (§4.2)
+			a.app.AttestRegister(a.nodeIDHex)
+		}
+		return attestStatusError(status[0])
+	}
+	a.access.Lock()
+	a.until = time.Now().Add(attestHold)
+	a.access.Unlock()
+	return nil
+}
+
+// streamHeader is what a flow of the set carries (§5)
+func (a *attester) streamHeader(set string) http.Header {
+	header := http.Header{}
+	header.Set(appSetHeader, set)
+	if a.listsVersion > 0 {
+		header.Set(listsVersionHeader, strconv.FormatUint(a.listsVersion, 10))
+	}
+	return header
+}
+
+// dialTagged opens a flow of an app set (§5): with its tag in an attested connection, handed over only after the
+// node's answer, so that a refusal comes before the app writes. attest-required: the connection is not proven (a new
+// one of Cronet's, or the proof's 9 minutes are over), so the outbound proves and repeats the flow once; a second
+// one is the flow's refusal, and the rule's fallback decides (§7.3).
+func (h *Outbound) dialTagged(ctx context.Context, destination M.Socksaddr, set string) (net.Conn, error) {
+	for attempt := 0; ; attempt++ {
+		if !h.attest.attested() {
+			// a failed proof says so in the log; the node then answers attest-required
+			if err := h.attest.prove(ctx); err != nil {
+				h.logger.DebugContext(ctx, err)
+			}
+		}
+		conn, err := h.dialStream(ctx, destination, h.attest.streamHeader(set))
+		if err != nil {
+			return nil, err
+		}
+		stream, isStream := upstreamOf[*cronet.BidirectionalConn](conn)
+		if !isStream {
+			conn.Close()
+			return nil, E.New("naive: no stream under the connection, a flow with a tag needs its answer")
+		}
+		checked := &statusConn{Conn: conn, ctx: ctx, logger: h.logger, headers: stream.WaitForHeadersContext, ack: h.awaitDial, mustAnswer: true}
+		err = checked.await(ctx)
+		if err == nil {
+			return checked, nil
+		}
+		conn.Close()
+		var refusal *attestRefusal
+		if errors.As(err, &refusal) {
+			if refusal.value == refusedAttestRequired && attempt == 0 {
+				h.attest.forget()
+				continue
+			}
+			if attestReported(refusal.value) {
+				h.attest.app.AttestRefused(h.Tag(), refusal.value, false)
+			}
+		}
+		return nil, err
+	}
+}

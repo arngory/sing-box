@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"strings"
@@ -63,6 +64,8 @@ type Outbound struct {
 	awaitDial bool
 	// neko: UDP as HTTP/3 datagrams (the udp_datagram option), nil without it
 	datagram *datagramClient
+	// neko: app-attest-v1 (the attest option), nil without it or for a profile that binds nothing
+	attest *attester
 }
 
 var _ adapter.FlowOutbound = (*Outbound)(nil)
@@ -235,6 +238,40 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			echConfigList = block.Bytes
 		}
 	}
+	// neko: app-attest-v1, the proof's channel binding and the app that signs (attest_neko.go)
+	var attest *attester
+	var exactCertificates [][]byte
+	insecureConcurrency := options.InsecureConcurrency
+	if options.Attest != nil {
+		app := service.FromContext[adapter.NikoAttest](ctx)
+		rootKeys := append(certificate.StorePublicKeyHashes(C.CertificateStoreChrome, libraryAnchors()),
+			certificate.StorePublicKeyHashes(C.CertificateStoreMozilla, libraryAnchors())...)
+		binding, exact, bound, err := attestChannel(options, trustedRootCertificates, rootKeys)
+		switch {
+		case err != nil:
+			return nil, err
+		case app == nil:
+			logger.Warn("attest: no app to sign in this core, the connections stay unattested")
+		case !bound:
+			// §4.2: a profile without pins and without its own leaf binds nothing
+			logger.Warn("attest: the profile has neither pins nor its own leaf certificate, it stays unattested")
+		default:
+			attest, err = newAttester(ctx, logger, tag, options.Attest, binding, app)
+			if err != nil {
+				return nil, err
+			}
+			if exact != nil {
+				// the own leaf checked exactly, not taken as a root (§4.2)
+				exactCertificates = [][]byte{exact}
+				trustedRootCertificates = ""
+			}
+			if insecureConcurrency > 1 {
+				// a proof holds for the one pool it went over: Cronet's pools do not share connections
+				logger.Info("attest: insecure_concurrency ", insecureConcurrency, " taken as 1")
+				insecureConcurrency = 1
+			}
+		}
+	}
 	var quicCongestionControl cronet.QUICCongestionControl
 	switch options.QUICCongestionControl {
 	case "":
@@ -257,7 +294,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		ServerName:               serverName,
 		Username:                 options.Username,
 		Password:                 options.Password,
-		InsecureConcurrency:      options.InsecureConcurrency,
+		InsecureConcurrency:      insecureConcurrency,
 		ExtraHeaders:             extraHeaders,
 		ReceiveWindow:            options.ReceiveWindow.Value(),
 		TrustedRootCertificates:  trustedRootCertificates,
@@ -277,6 +314,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		// or a hash of another length fails here
 		// Without pins of the profile's: the keys of the roots of the core's store, where it is a list (above)
 		CertificatePublicKeySHA256: publicKeyPins,
+		ExactServerCertificates:    exactCertificates,
 	}
 	client, err := cronet.NewNaiveClient(clientOptions)
 	if err != nil {
@@ -299,6 +337,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		logger:    logger,
 		client:    client,
 		awaitDial: options.AwaitDial,
+		attest:    attest,
 	}
 	if uotOptions.Enabled {
 		naiveOutbound.uotClient = &uot.Client{
@@ -365,6 +404,10 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if h.icmp != nil {
 		scope.Add(h.icmp.Close)
 	}
+	if h.attest != nil {
+		h.attest.start(h.client)
+		scope.Add(h.attest.Close)
+	}
 	h.logger.Info("NaiveProxy started, version: ", h.client.Engine().Version())
 	return nil
 }
@@ -373,7 +416,12 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
-		conn, err := h.dialStream(ctx, destination)
+		if h.attest != nil {
+			if metadata := adapter.ContextFrom(ctx); metadata != nil && metadata.NikoAppSet != "" {
+				return h.dialTagged(ctx, destination, metadata.NikoAppSet)
+			}
+		}
+		conn, err := h.dialStream(ctx, destination, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -386,6 +434,9 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			return conn, nil
 		}
 		checked := &statusConn{Conn: conn, ctx: ctx, logger: h.logger, headers: stream.WaitForHeadersContext, ack: h.awaitDial}
+		if h.attest != nil {
+			checked.onRefused = func(value string) { h.attest.app.AttestRefused(h.Tag(), value, false) }
+		}
 		if h.awaitDial {
 			// the dial's outcome at the destination before the connection is handed out (neko)
 			if err = checked.await(ctx); err != nil {
@@ -510,6 +561,9 @@ func (h *Outbound) MultiplexEnabled() bool {
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 	h.client.CloseAllConnections()
 	h.datagram.interfaceChanged()
+	if h.attest != nil {
+		h.attest.networkChanged()
+	}
 }
 
 func (h *Outbound) SetKeepIdleConnections(keep bool) {
@@ -529,12 +583,18 @@ func (h *Outbound) CloseIdleConnections() {
 	}
 }
 
-func (h *Outbound) dialStream(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+func (h *Outbound) dialStream(ctx context.Context, destination M.Socksaddr, header http.Header) (net.Conn, error) {
 	h.streamAccess.Lock()
 	h.streams++
 	h.streamAccess.Unlock()
 	keepSession := adapter.KeepSessionFromContext(ctx)
-	conn, err := h.client.DialEarly(ctx, destination)
+	var conn cronet.NaiveConn
+	var err error
+	if header != nil {
+		conn, err = h.client.DialEarlyWithHeaders(ctx, destination, header)
+	} else {
+		conn, err = h.client.DialEarly(ctx, destination)
+	}
 	if err != nil {
 		h.releaseStream(keepSession)
 		return nil, err
@@ -566,7 +626,7 @@ type naiveDialer Outbound
 // a read of cronet's stream is a trip to Chromium's network thread, and uot.Conn reads a packet in several small ones;
 // a write is one too, and the next waits for it (neko, uot_neko.go).
 func (d *naiveDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	conn, err := (*Outbound)(d).dialStream(ctx, destination)
+	conn, err := (*Outbound)(d).dialStream(ctx, destination, nil)
 	if err != nil {
 		return nil, err
 	}

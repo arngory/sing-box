@@ -1,0 +1,363 @@
+//go:build with_naive_outbound && with_purego && with_gvisor
+
+package naive_test
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json/badoption"
+	"github.com/sagernet/sing/service"
+)
+
+// app-attest-v1 through the outbound and its library, against a node of this test's (neko): the proof stream of §4,
+// the tag of §5 and the refusals of §7.3.
+
+const attestTestNode = "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+
+// attestApp is the app's side: a device key of the test's, and what it heard.
+type attestApp struct {
+	key      *ecdsa.PrivateKey
+	keyID    []byte
+	access   sync.Mutex
+	refused  []string
+	register int
+}
+
+func newAttestApp(t *testing.T) *attestApp {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyID := sha256.Sum256(spki)
+	return &attestApp{key: key, keyID: keyID[:]}
+}
+
+func (a *attestApp) AttestSign(nodeID string, message []byte) ([]byte, []byte, error) {
+	if nodeID != attestTestNode {
+		return nil, nil, errors.New("no key for this node")
+	}
+	sum := sha256.Sum256(message)
+	signature, err := ecdsa.SignASN1(rand.Reader, a.key, sum[:])
+	return a.keyID, signature, err
+}
+
+func (a *attestApp) AttestRefused(outbound string, refused string, udp bool) {
+	a.access.Lock()
+	a.refused = append(a.refused, refused)
+	a.access.Unlock()
+}
+
+func (a *attestApp) AttestRegister(nodeID string) {
+	a.access.Lock()
+	a.register++
+	a.access.Unlock()
+}
+
+func (a *attestApp) heard() []string {
+	a.access.Lock()
+	defer a.access.Unlock()
+	return append([]string(nil), a.refused...)
+}
+
+// attestNode is a naive node with app-attest: a proof makes its connection attested, a CONNECT with a tag in a
+// connection that is not is 403 attest-required, and strict refuses an untagged one there with 403 attest.
+type attestNode struct {
+	port    uint16
+	key     *ecdsa.PublicKey
+	keyID   []byte
+	binding []byte
+	strict  bool
+	// never: every proof answered 0x01, the key unknown
+	unknown bool
+	proofs  atomic.Int32
+	tags    sync.Map // tag -> count
+}
+
+type attestConnKey struct{}
+
+type attestConnState struct {
+	access   sync.Mutex
+	nonce    []byte
+	attested bool
+}
+
+func startAttestNode(t *testing.T, pki nekoPKI, node *attestNode) {
+	t.Helper()
+	certificate, err := tls.X509KeyPair([]byte(pki.certPEM), []byte(pki.keyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.port = uint16(listener.Addr().(*net.TCPAddr).Port)
+	server := &http.Server{
+		Handler: http.HandlerFunc(node.serve),
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			return context.WithValue(ctx, attestConnKey{}, &attestConnState{})
+		},
+	}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { server.Close() })
+}
+
+func (n *attestNode) serve(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodConnect {
+		http.NotFound(w, r)
+		return
+	}
+	state := r.Context().Value(attestConnKey{}).(*attestConnState)
+	flusher := w.(http.Flusher)
+	refuse := func(why string) {
+		w.Header().Set("Padding", strings.Repeat("~", 16))
+		w.Header().Set("Niko-Refused", why)
+		w.WriteHeader(http.StatusForbidden)
+	}
+	if r.Host == "attest.niko.arpa:0" {
+		n.prove(w, r, state)
+		return
+	}
+	state.access.Lock()
+	attested := state.attested
+	state.access.Unlock()
+	if tag := r.Header.Get("Niko-App-Set"); tag != "" {
+		if !attested {
+			refuse("attest-required")
+			return
+		}
+		count, _ := n.tags.LoadOrStore(tag, new(atomic.Int32))
+		count.(*atomic.Int32).Add(1)
+	} else if n.strict && !attested {
+		refuse("attest")
+		return
+	}
+	var dialer net.Dialer
+	out, err := dialer.DialContext(r.Context(), "tcp", r.Host)
+	if err != nil {
+		panic(http.ErrAbortHandler)
+	}
+	defer out.Close()
+	w.Header().Set("Padding", strings.Repeat("~", 32))
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	go func() {
+		if _, upErr := io.Copy(out, &knockPaddedReader{reader: r.Body}); upErr == nil {
+			_ = out.(*net.TCPConn).CloseWrite()
+		}
+	}()
+	_, _ = io.Copy(&knockPaddedWriter{writer: w, flusher: flusher}, out)
+}
+
+// prove: §4.1, a nonce in the answer, the client's frame, one status byte
+func (n *attestNode) prove(w http.ResponseWriter, r *http.Request, state *attestConnState) {
+	flusher := w.(http.Flusher)
+	nonce := make([]byte, 32)
+	_, _ = rand.Read(nonce)
+	w.Header().Set("Padding", strings.Repeat("~", 32))
+	w.Header().Set("Niko-Attest-Nonce", base64.RawURLEncoding.EncodeToString(nonce))
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	reader := &knockPaddedReader{reader: r.Body}
+	head := make([]byte, 1+32+2)
+	writer := &knockPaddedWriter{writer: w, flusher: flusher}
+	status := func(b byte) { _, _ = writer.Write([]byte{b}) }
+	if _, err := io.ReadFull(reader, head); err != nil || head[0] != 1 {
+		status(0x04)
+		return
+	}
+	signature := make([]byte, binary.BigEndian.Uint16(head[33:]))
+	if _, err := io.ReadFull(reader, signature); err != nil {
+		status(0x04)
+		return
+	}
+	n.proofs.Add(1)
+	if n.unknown || string(head[1:33]) != string(n.keyID) {
+		status(0x01)
+		return
+	}
+	nodeID, _ := hex.DecodeString(attestTestNode)
+	message := append(append(append([]byte("app-attest-v1\x00"), nonce...), nodeID...), n.binding...)
+	sum := sha256.Sum256(message)
+	if !ecdsa.VerifyASN1(n.key, sum[:], signature) {
+		status(0x02)
+		return
+	}
+	state.access.Lock()
+	state.attested = true
+	state.access.Unlock()
+	status(0x00)
+}
+
+// attestBindingOf: binding(1, {pin}) as §4.2 has it
+func attestBindingOf(pin []byte) []byte {
+	hash := sha256.New()
+	hash.Write([]byte("app-attest-v1 binding\x00"))
+	hash.Write([]byte{1, 1})
+	hash.Write(pin)
+	return hash.Sum(nil)
+}
+
+func attestClient(t *testing.T, pki nekoPKI, port uint16, app *attestApp) adapter.Outbound {
+	t.Helper()
+	ctx, cancel := context.WithCancel(include.Context(context.Background()))
+	ctx = service.ContextWith[adapter.NikoAttest](ctx, app)
+	instance, err := box.New(box.Options{Context: ctx, Options: option.Options{
+		Log: &option.LogOptions{Level: "warn"},
+		Outbounds: []option.Outbound{{Type: C.TypeDirect, Tag: "direct"}, {
+			Type: C.TypeNaive,
+			Tag:  "naive-out",
+			Options: &option.NaiveOutboundOptions{
+				ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: port},
+				Username:      "niko",
+				Password:      "naive-test",
+				// taken as 1 under attest
+				InsecureConcurrency: 2,
+				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{TLS: &option.OutboundTLSOptions{
+					Enabled:                    true,
+					ServerName:                 nekoNaiveName,
+					Certificate:                badoption.Listable[string]{pki.caPEM},
+					CertificatePublicKeySHA256: badoption.Listable[[]byte]{pki.leafPin},
+				}},
+				Attest: &option.NaiveAttestOptions{NodeID: attestTestNode, ListsVersion: 7},
+			},
+		}},
+	}})
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if err = instance.Start(); err != nil {
+		instance.Close()
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		instance.Close()
+		cancel()
+	})
+	outbound, loaded := instance.Outbound().Outbound("naive-out")
+	if !loaded {
+		t.Fatal("no naive-out")
+	}
+	return outbound
+}
+
+func attestEcho(t *testing.T, outbound adapter.Outbound, set string) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if set != "" {
+		ctx = adapter.WithContext(ctx, &adapter.InboundContext{NikoAppSet: set})
+	}
+	conn, err := outbound.DialContext(ctx, "tcp", nekoStartEcho(t))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err = conn.Write([]byte("ping")); err != nil {
+		return err
+	}
+	answer := make([]byte, 4)
+	if _, err = io.ReadFull(conn, answer); err != nil {
+		return err
+	}
+	if string(answer) != "ping" {
+		return errors.New("echo answered " + string(answer))
+	}
+	return nil
+}
+
+func TestNekoAttestTaggedFlow(t *testing.T) {
+	pki := nekoMakePKI(t)
+	app := newAttestApp(t)
+	node := &attestNode{key: &app.key.PublicKey, keyID: app.keyID, binding: attestBindingOf(pki.leafPin)}
+	startAttestNode(t, pki, node)
+	outbound := attestClient(t, pki, node.port, app)
+	if err := attestEcho(t, outbound, "bank-inside"); err != nil {
+		t.Fatal("a flow with a tag: ", err)
+	}
+	if count, loaded := node.tags.Load("bank-inside"); !loaded || count.(*atomic.Int32).Load() != 1 {
+		t.Fatal("the node saw no tag")
+	}
+	if node.proofs.Load() < 1 {
+		t.Fatal("no proof")
+	}
+	if err := attestEcho(t, outbound, ""); err != nil {
+		t.Fatal("a flow without a tag: ", err)
+	}
+	if heard := app.heard(); len(heard) > 0 {
+		t.Fatal("the app heard of refusals: ", heard)
+	}
+}
+
+// The key unknown to the node: the flow with a tag is proven, repeated once and refused, the app hears of
+// attest-required and registers again.
+func TestNekoAttestUnknownKey(t *testing.T) {
+	pki := nekoMakePKI(t)
+	app := newAttestApp(t)
+	node := &attestNode{key: &app.key.PublicKey, keyID: app.keyID, binding: attestBindingOf(pki.leafPin), unknown: true}
+	startAttestNode(t, pki, node)
+	outbound := attestClient(t, pki, node.port, app)
+	err := attestEcho(t, outbound, "bank-inside")
+	if err == nil || !strings.Contains(err.Error(), "attest-required") {
+		t.Fatal("a flow with a tag at a node that does not know the key: ", err)
+	}
+	if heard := app.heard(); len(heard) != 1 || heard[0] != "attest-required" {
+		t.Fatal("heard ", heard)
+	}
+	app.access.Lock()
+	registered := app.register
+	app.access.Unlock()
+	if registered == 0 {
+		t.Fatal("no registration asked for after 0x01")
+	}
+}
+
+// strict: a flow without a tag in a connection not proven is refused with attest, and the app hears of it.
+func TestNekoAttestStrictUntagged(t *testing.T) {
+	pki := nekoMakePKI(t)
+	app := newAttestApp(t)
+	node := &attestNode{key: &app.key.PublicKey, keyID: app.keyID, binding: attestBindingOf(pki.leafPin), strict: true, unknown: true}
+	startAttestNode(t, pki, node)
+	outbound := attestClient(t, pki, node.port, app)
+	if err := attestEcho(t, outbound, ""); err == nil || !strings.Contains(err.Error(), "refused by the node: attest") {
+		t.Fatal("an untagged flow under strict: ", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(app.heard()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if heard := app.heard(); len(heard) != 1 || heard[0] != "attest" {
+		t.Fatal("heard ", heard)
+	}
+}

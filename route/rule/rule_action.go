@@ -49,6 +49,7 @@ func newRuleActionRouteOptions(options option.RawRouteOptionsActionOptions) (Rul
 		TCPDesync:                 desync,
 		TLSSpoof:                  spoof,
 		TLSSpoofMethod:            spoofMethod,
+		NikoAppSet:                options.NikoAppSet,
 	}, nil
 }
 
@@ -221,6 +222,7 @@ type RuleActionRouteOptions struct {
 	TCPDesync                 *tcpdesync.Strategy
 	TLSSpoof                  string
 	TLSSpoofMethod            tlsspoof.Method
+	NikoAppSet                string
 }
 
 func (r *RuleActionRouteOptions) Type() string {
@@ -269,6 +271,10 @@ func (r *RuleActionRouteOptions) Descriptions() []string {
 	if r.TLSSpoof != "" {
 		descriptions = append(descriptions, F.ToString("tls-spoof=", r.TLSSpoof))
 		descriptions = append(descriptions, F.ToString("tls-spoof-method=", r.TLSSpoofMethod.String()))
+	}
+	if r.NikoAppSet != "" {
+		// the set's tag stays out of the log as everywhere (app-attest-v1 §8)
+		descriptions = append(descriptions, "niko-app-set")
 	}
 	return descriptions
 }

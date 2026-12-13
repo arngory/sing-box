@@ -93,6 +93,8 @@ type InboundContext struct {
 	TCPDesync                 *tcpdesync.Strategy
 	TLSSpoof                  string
 	TLSSpoofMethod            tlsspoof.Method
+	// neko: the app set of the rule that sent the flow (route option niko_app_set), "" for none
+	NikoAppSet string
 
 	NetworkStrategy *C.NetworkStrategy
 	FallbackDelay   time.Duration
