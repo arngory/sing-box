@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -430,7 +431,10 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
 		if h.attest != nil {
-			if metadata := adapter.ContextFrom(ctx); metadata != nil && metadata.NikoAppSet != "" {
+			// the flow's set, only where this outbound reaches the flow's own destination: a hop of a chain (the
+			// detour of another outbound, which dials its server) gets the flow's metadata too, and its node would
+			// take the set for a flow of its own
+			if metadata := adapter.ContextFrom(ctx); metadata != nil && metadata.NikoAppSet != "" && flowsOwn(metadata, destination) {
 				return h.dialTagged(ctx, destination, metadata.NikoAppSet)
 			}
 			h.attest.proveSoon(ctx)
@@ -711,3 +715,13 @@ var libraryAnchors = sync.OnceValue(func() []certificate.IntermediateAnchor {
 	}
 	return anchors
 })
+
+// flowsOwn: destination is the flow's own, as the router dials it (its name or address, or one of the addresses a
+// resolve action gave it), not the server of the next outbound of a chain (neko)
+func flowsOwn(metadata *adapter.InboundContext, destination M.Socksaddr) bool {
+	if destination == metadata.Destination {
+		return true
+	}
+	return destination.IsIP() && destination.Port == metadata.Destination.Port &&
+		slices.Contains(metadata.DestinationAddresses, destination.Addr)
+}

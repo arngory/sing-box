@@ -17,6 +17,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/naive"
 	"github.com/sagernet/sing/common/json/badoption"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 )
 
@@ -282,12 +284,32 @@ func attestClient(t *testing.T, pki nekoPKI, port uint16, app *attestApp) adapte
 
 func attestEcho(t *testing.T, outbound adapter.Outbound, set string) error {
 	t.Helper()
+	return attestEchoHop(t, outbound, set, false)
+}
+
+// attestEchoHop: hop, the outbound dials as a chain's hop does, for a flow whose own destination is elsewhere
+func attestEchoHop(t *testing.T, outbound adapter.Outbound, set string, hop bool) error {
+	t.Helper()
+	return attestEchoAs(t, outbound, set, func(echo M.Socksaddr) adapter.InboundContext {
+		if hop {
+			return adapter.InboundContext{Destination: M.ParseSocksaddrHostPort("bank.example", 443)}
+		}
+		return adapter.InboundContext{Destination: echo}
+	})
+}
+
+// attestEchoAs: the flow's metadata of the echo's address
+func attestEchoAs(t *testing.T, outbound adapter.Outbound, set string, flow func(echo M.Socksaddr) adapter.InboundContext) error {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	echo := nekoStartEcho(t)
 	if set != "" {
-		ctx = adapter.WithContext(ctx, &adapter.InboundContext{NikoAppSet: set})
+		metadata := flow(echo)
+		metadata.NikoAppSet = set
+		ctx = adapter.WithContext(ctx, &metadata)
 	}
-	conn, err := outbound.DialContext(ctx, "tcp", nekoStartEcho(t))
+	conn, err := outbound.DialContext(ctx, "tcp", echo)
 	if err != nil {
 		return err
 	}
@@ -323,6 +345,25 @@ func TestNekoAttestTaggedFlow(t *testing.T) {
 	}
 	if err := attestEcho(t, outbound, ""); err != nil {
 		t.Fatal("a flow without a tag: ", err)
+	}
+	// a chain's hop: the flow's set stays with the flow's own outbound, this node sees none
+	if err := attestEchoHop(t, outbound, "bank-inside", true); err != nil {
+		t.Fatal("a hop: ", err)
+	}
+	if count, _ := node.tags.Load("bank-inside"); count.(*atomic.Int32).Load() != 1 {
+		t.Fatal("a hop's dial carried the flow's set")
+	}
+	// a flow of a name a resolve action gave addresses: the router dials one of them, the flow's own
+	if err := attestEchoAs(t, outbound, "bank-inside", func(echo M.Socksaddr) adapter.InboundContext {
+		return adapter.InboundContext{
+			Destination:          M.ParseSocksaddrHostPort("bank.example", echo.Port),
+			DestinationAddresses: []netip.Addr{echo.Addr},
+		}
+	}); err != nil {
+		t.Fatal("a resolved flow: ", err)
+	}
+	if count, _ := node.tags.Load("bank-inside"); count.(*atomic.Int32).Load() != 2 {
+		t.Fatal("a resolved flow went without its set")
 	}
 	if heard := app.heard(); len(heard) > 0 {
 		t.Fatal("the app heard of refusals: ", heard)
