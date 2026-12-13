@@ -414,6 +414,10 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if h.attest != nil {
 		h.attest.start(func(ctx context.Context) (net.Conn, error) {
 			return h.dialStream(ctx, M.Socksaddr{Fqdn: attestName}, nil)
+		}, func() bool {
+			h.streamAccess.Lock()
+			defer h.streamAccess.Unlock()
+			return h.closeIdle
 		})
 		scope.Add(h.attest.Close)
 	}
@@ -429,6 +433,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			if metadata := adapter.ContextFrom(ctx); metadata != nil && metadata.NikoAppSet != "" {
 				return h.dialTagged(ctx, destination, metadata.NikoAppSet)
 			}
+			h.attest.proveSoon(ctx)
 		}
 		conn, err := h.dialStream(ctx, destination, nil)
 		if err != nil {
@@ -592,7 +597,7 @@ func (h *Outbound) CloseIdleConnections() {
 	h.streamAccess.Lock()
 	defer h.streamAccess.Unlock()
 	if h.streams == 0 {
-		h.client.CloseAllConnections()
+		h.closeAllConnections()
 	}
 }
 
@@ -620,12 +625,20 @@ func (h *Outbound) dialStream(ctx context.Context, destination M.Socksaddr, head
 	return &streamConn{NaiveConn: conn, onClose: func() { h.releaseStream(keepSession) }}, nil
 }
 
+// closeAllConnections closes the outbound's connections by its own choice (idle): their proof goes with them.
+func (h *Outbound) closeAllConnections() {
+	h.client.CloseAllConnections()
+	if h.attest != nil {
+		h.attest.forget()
+	}
+}
+
 func (h *Outbound) releaseStream(keepSession bool) {
 	h.streamAccess.Lock()
 	defer h.streamAccess.Unlock()
 	h.streams--
 	if h.closeIdle && !keepSession && h.streams == 0 {
-		h.client.CloseAllConnections()
+		h.closeAllConnections()
 	}
 }
 

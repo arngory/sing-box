@@ -273,6 +273,9 @@ func attestClient(t *testing.T, pki nekoPKI, port uint16, app *attestApp) adapte
 	if !loaded {
 		t.Fatal("no naive-out")
 	}
+	// as an outbound the routes use: it keeps its idle connections (one no route names closes them, and proves on
+	// each flow's demand)
+	outbound.(interface{ SetKeepIdleConnections(bool) }).SetKeepIdleConnections(true)
 	return outbound
 }
 
@@ -370,7 +373,14 @@ func TestNekoAttestStrictUntagged(t *testing.T) {
 // A proof that no longer holds, with nothing to tell the client (the node restarted, Cronet changed connections
 // quietly): the untagged flow refused with attest makes the outbound prove again, and the next flow passes.
 func TestNekoAttestRefusedProvesAgain(t *testing.T) {
-	defer naive.NekoSetAttestRefusedGap(0)()
+	for _, gap := range []time.Duration{0, 500 * time.Millisecond} {
+		// 0: the refusal proves at once; 500 ms: it comes inside the gap, and the proof is set for its end
+		t.Run(gap.String(), func(t *testing.T) { testAttestRefusedProvesAgain(t, gap) })
+	}
+}
+
+func testAttestRefusedProvesAgain(t *testing.T, gap time.Duration) {
+	defer naive.NekoSetAttestRefusedGap(gap)()
 	pki := nekoMakePKI(t)
 	app := newAttestApp(t)
 	node := &attestNode{key: &app.key.PublicKey, keyID: app.keyID, binding: attestBindingOf(pki.leafPin), strict: true}
@@ -397,6 +407,30 @@ func TestNekoAttestRefusedProvesAgain(t *testing.T) {
 	waitFor("proof after the refusal", func() bool { return node.proofs.Load() > proofs })
 	waitFor("passing flow", func() bool { return attestEcho(t, outbound, "") == nil })
 	if heard := app.heard(); len(heard) != 1 || heard[0] != "attest" {
+		t.Fatal("heard ", heard)
+	}
+}
+
+// The outbound closes its idle connections itself: the proof goes with them, and the next flow without a tag proves
+// before it goes, so that strict does not refuse it.
+func TestNekoAttestIdleClose(t *testing.T) {
+	pki := nekoMakePKI(t)
+	app := newAttestApp(t)
+	node := &attestNode{key: &app.key.PublicKey, keyID: app.keyID, binding: attestBindingOf(pki.leafPin), strict: true}
+	startAttestNode(t, pki, node)
+	outbound := attestClient(t, pki, node.port, app)
+	if err := attestEcho(t, outbound, ""); err != nil {
+		t.Fatal("an untagged flow: ", err)
+	}
+	proofs := node.proofs.Load()
+	outbound.(interface{ CloseIdleConnections() }).CloseIdleConnections()
+	if err := attestEcho(t, outbound, ""); err != nil {
+		t.Fatal("an untagged flow after the outbound closed its connections: ", err)
+	}
+	if node.proofs.Load() <= proofs {
+		t.Fatal("no proof before the flow")
+	}
+	if heard := app.heard(); len(heard) > 0 {
 		t.Fatal("heard ", heard)
 	}
 }

@@ -59,8 +59,11 @@ var (
 	attestRetry = 30 * time.Second
 	// attestWait bounds one proof: the node drops a stream without its frame in 10 s
 	attestWait = 15 * time.Second
-	// attestRefusedGap: refused flows without a tag start a proof at most this often
+	// attestRefusedGap: refused flows without a tag start a proof at most this often, and a failed proof is not
+	// tried again for a flow without a tag before it is over
 	attestRefusedGap = 10 * time.Second
+	// attestUntaggedWait: how long a flow without a tag waits for a proof before it goes as it is
+	attestUntaggedWait = 3 * time.Second
 )
 
 var (
@@ -199,10 +202,16 @@ type attester struct {
 	// generation goes up with forget: a proof that began before it says nothing of the connections after
 	generation uint64
 	flight     *attestFlight
-	// started: when the last proof began, so that refusals of flows do not start one proof each
-	started time.Time
-	pause   pause.Manager
-	paused  *list.Element[pause.Callback]
+	// started: when the last proof began, so that refusals of flows do not start one proof each; failed: when the
+	// last one failed. deferred: a proof is set for the end of the gap
+	started  time.Time
+	failed   time.Time
+	deferred bool
+	// idle: the outbound closes its connections when no stream is open (a member of a group not chosen): then no
+	// proof on the timer, which would keep a connection that nothing uses, only on a flow's demand
+	idle   func() bool
+	pause  pause.Manager
+	paused *list.Element[pause.Callback]
 }
 
 type attestFlight struct {
@@ -231,8 +240,9 @@ func newAttester(ctx context.Context, logger logger.ContextLogger, outbound stri
 	}, nil
 }
 
-func (a *attester) start(dial func(ctx context.Context) (net.Conn, error)) {
+func (a *attester) start(dial func(ctx context.Context) (net.Conn, error), idle func() bool) {
 	a.dial = dial
+	a.idle = idle
 	a.pause = service.FromContext[pause.Manager](a.ctx)
 	if a.pause != nil {
 		// the device or its network wakes: the connections may be new, and the timer stood still
@@ -269,13 +279,46 @@ func (a *attester) forget() {
 }
 
 // refused: the node refused a flow without a tag for want of a proof (attest or attest-required, §7.3). The
-// connection is not proven, so the outbound proves again, at most once in attestRefusedGap.
+// connection is not proven, so the outbound proves again, at most once in attestRefusedGap: a refusal inside the gap
+// sets the proof for its end rather than being dropped.
 func (a *attester) refused() {
 	a.access.Lock()
-	recent := time.Since(a.started) < attestRefusedGap
-	a.access.Unlock()
-	if !recent {
+	left := attestRefusedGap - time.Since(a.started)
+	if left <= 0 {
+		a.access.Unlock()
 		a.networkChanged()
+		return
+	}
+	if a.deferred {
+		a.access.Unlock()
+		return
+	}
+	a.deferred = true
+	a.access.Unlock()
+	time.AfterFunc(left, func() {
+		a.access.Lock()
+		a.deferred = false
+		a.access.Unlock()
+		if a.ctx.Err() == nil {
+			a.networkChanged()
+		}
+	})
+}
+
+// proveSoon: a flow without a tag in a connection not proven (the outbound closed its connections, or the proof is
+// over) proves first, waiting attestUntaggedWait at most, so that a node with unattested deny does not refuse it.
+// After a failed proof the flow goes as it is until the gap is over.
+func (a *attester) proveSoon(ctx context.Context) {
+	a.access.Lock()
+	skip := time.Now().Round(0).Before(a.until) || time.Since(a.failed) < attestRefusedGap
+	a.access.Unlock()
+	if skip {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, attestUntaggedWait)
+	defer cancel()
+	if err := a.prove(ctx); err != nil {
+		a.logger.DebugContext(ctx, err)
 	}
 }
 
@@ -299,6 +342,10 @@ func (a *attester) loop() {
 		case <-a.wake:
 			timer.Stop()
 		case <-timer.C:
+		}
+		if a.idle != nil && a.idle() {
+			next = attestRepeat
+			continue
 		}
 		if err := a.prove(a.ctx); err != nil {
 			a.logger.Debug("attest: ", err)
@@ -325,10 +372,21 @@ func (a *attester) prove(ctx context.Context) error {
 			a.started = time.Now()
 			go func() {
 				proveCtx, cancel := context.WithTimeout(a.ctx, attestWait)
-				flight.err = a.proveOnce(proveCtx, flight.generation)
+				result := make(chan error, 1)
+				go func() { result <- a.proveOnce(proveCtx, flight.generation) }()
+				select {
+				case flight.err = <-result:
+				case <-proveCtx.Done():
+					// the app's signature has no time limit of its own: a proof that hangs there is let go, and its
+					// late end proves nothing (proveOnce checks its context)
+					flight.err = E.Cause(proveCtx.Err(), "attest: the proof")
+				}
 				cancel()
 				a.access.Lock()
 				a.flight = nil
+				if flight.err != nil {
+					a.failed = time.Now()
+				}
 				a.access.Unlock()
 				close(flight.done)
 			}()
@@ -395,7 +453,7 @@ func (a *attester) proveOnce(ctx context.Context, generation uint64) error {
 		return attestStatusError(status[0])
 	}
 	a.access.Lock()
-	if a.generation == generation {
+	if a.generation == generation && ctx.Err() == nil {
 		a.until = time.Now().Round(0).Add(attestHold)
 	}
 	a.access.Unlock()
