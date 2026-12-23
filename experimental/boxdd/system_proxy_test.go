@@ -129,7 +129,7 @@ func TestNekoSystemProxy(t *testing.T) {
 	const set = "set true 127.0.0.1:2080 [localhost]"
 
 	// a start: the stored preference (on by default), the previous platform options gone, the proxy set after the core
-	if err := d.StartService(caller("1000"), config, proxy); err != nil {
+	if err := d.StartService(caller("1000"), config, proxy, nil); err != nil {
 		t.Fatal(err)
 	}
 	expect("the start", "prefer true", "reset", set)
@@ -151,7 +151,7 @@ func TestNekoSystemProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect("the stop", "reset")
-	if err = d.StartService(caller("1000"), config, proxy); err != nil {
+	if err = d.StartService(caller("1000"), config, proxy, nil); err != nil {
 		t.Fatal(err)
 	}
 	expect("started again", "prefer false", "reset", set)
@@ -172,7 +172,7 @@ func TestNekoSystemProxy(t *testing.T) {
 	sessionChange(t, d, expect)
 
 	// a start without one (DesktopService's): none set, and none kept
-	if err = d.StartService(caller("1000"), config, nil); err != nil {
+	if err = d.StartService(caller("1000"), config, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	expect("a start without", "prefer false", "reset")
@@ -222,7 +222,7 @@ func TestNekoSystemProxyRefused(t *testing.T) {
 	const config = `{"log": {"level": "error"}, "outbounds": [{"type": "direct", "tag": "direct"}]}`
 	proxy := &SystemProxy{Server: "127.0.0.1", Port: 2080}
 	d, platform := proxyDaemon(t, "1000")
-	if err := d.StartService(caller("1000"), config, proxy); err != nil {
+	if err := d.StartService(caller("1000"), config, proxy, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -231,7 +231,7 @@ func TestNekoSystemProxyRefused(t *testing.T) {
 	err := (&managedHandler{daemon: d}).ServiceReload(context.Background())
 	d.lifecycleAccess.Unlock()
 	stoppedForProxy(t, d, "a reload without its proxy", err)
-	err = d.StartService(caller("1000"), config, proxy)
+	err = d.StartService(caller("1000"), config, proxy, nil)
 	stoppedForProxy(t, d, "a start without its proxy", err)
 	if platform.set {
 		t.Fatal("a system proxy left")
@@ -256,12 +256,12 @@ func TestNekoSystemProxyRefused(t *testing.T) {
 	const tunConfig = `{"log": {"level": "error"}, "inbounds": [{"type": "tun", "address": ["172.19.0.1/30"],
 		"platform": {"http_proxy": {"enabled": true, "server": "127.0.0.1", "server_port": 2080}}}]}`
 	platform2.failSet = false
-	if err = again.StartService(caller("1000"), config, nil); err != nil {
+	if err = again.StartService(caller("1000"), config, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	running, statusBefore := again.startedService.Instance(), coreStatus(again)
 	platform2.take()
-	err = again.StartService(caller("1000"), tunConfig, proxy)
+	err = again.StartService(caller("1000"), tunConfig, proxy, nil)
 	if status.Code(err) != codes.InvalidArgument || again.startedService.Instance() != running {
 		t.Fatalf("a TUN's own: %v, the running core changed", err)
 	}
@@ -275,7 +275,7 @@ func TestNekoSystemProxyRefused(t *testing.T) {
 
 	// the backstop: a TUN's platform.http_proxy took the system proxy as the core started: refused as such
 	platform2.takenByCore = true
-	err = again.StartService(caller("1000"), config, proxy)
+	err = again.StartService(caller("1000"), config, proxy, nil)
 	if status.Code(err) != codes.InvalidArgument || again.startedService.Instance() != nil {
 		t.Fatalf("beside a TUN's: %v, the core running %v", err, again.startedService.Instance() != nil)
 	}

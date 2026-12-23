@@ -84,7 +84,9 @@ type Host interface {
 	// kept for the daemon's next start. With a systemProxy, that is the owner's system proxy while the core runs, as a
 	// TUN's platform.http_proxy is (SystemProxy). PermissionDenied when another user owns the daemon; the core's own
 	// error for a config it refuses. It takes the lifecycle lock: a method that calls it is not PolicyOwner's.
-	StartService(ctx context.Context, configContent string, systemProxy *SystemProxy) error
+	// A guard is asked under that lock, before anything of the running core is touched, and its error is the answer: a
+	// start of the service's own sees there a stop of the user's that held the lock before it. nil: none.
+	StartService(ctx context.Context, configContent string, systemProxy *SystemProxy, guard func() error) error
 	// Private: the daemon runs without a service, as the user whose window started it (private.go): it can open no TUN.
 	Private() bool
 }
@@ -213,12 +215,12 @@ func (d *Daemon) UserDirectory(userID string) string {
 	return userWorkingDirectory(userID)
 }
 
-func (d *Daemon) StartService(ctx context.Context, configContent string, systemProxy *SystemProxy) error {
+func (d *Daemon) StartService(ctx context.Context, configContent string, systemProxy *SystemProxy, guard func() error) error {
 	identity, err := peerIdentityFromContext(ctx)
 	if err != nil {
 		return status.Error(codes.Unauthenticated, err.Error())
 	}
-	return d.startServiceFor(ctx, identity, configContent, nil, systemProxy)
+	return d.startServiceFor(ctx, identity, configContent, nil, systemProxy, guard)
 }
 
 // registerServices makes and registers the added services, refusing one whose name is taken or whose Methods name a

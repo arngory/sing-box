@@ -246,7 +246,7 @@ func TestNekoHostStartService(t *testing.T) {
 	if err := saveStartOptions("1000", stored); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.StartService(verified("1000"), config, nil); err != nil {
+	if err := d.StartService(verified("1000"), config, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if d.startedService.Instance() == nil {
@@ -264,15 +264,27 @@ func TestNekoHostStartService(t *testing.T) {
 
 	// another user: refused, the owner's core as it was
 	running := d.startedService.Instance()
-	if err := d.StartService(verified("1001"), config, nil); status.Code(err) != codes.PermissionDenied {
+	if err := d.StartService(verified("1001"), config, nil, nil); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("another user: %v", err)
 	}
 	if d.startedService.Instance() != running {
 		t.Fatal("another user's start touched the core")
 	}
 
+	// a guard that refuses: its error, asked under the lifecycle lock, the core as it was
+	refused := status.Error(codes.Aborted, "stopped meanwhile")
+	if err := d.StartService(verified("1000"), config, nil, func() error {
+		if d.lifecycleAccess.TryLock() {
+			d.lifecycleAccess.Unlock()
+			t.Error("the guard is asked without the lifecycle lock")
+		}
+		return refused
+	}); err != refused || d.startedService.Instance() != running {
+		t.Fatalf("a guard's refusal: %v", err)
+	}
+
 	// a config the core refuses: its error, nothing runs, not to be started again with the daemon
-	if err := d.StartService(verified("1000"), `{"inbounds": [{"type": "no-such-inbound"}]}`, nil); err == nil {
+	if err := d.StartService(verified("1000"), `{"inbounds": [{"type": "no-such-inbound"}]}`, nil, nil); err == nil {
 		t.Fatal("a refused config started")
 	}
 	if d.startedService.Instance() != nil {

@@ -138,7 +138,11 @@ func runPrivate() error {
 		close(stdinClosed)
 	}()
 	signalChannel := make(chan os.Signal, 1)
-	signal.Notify(signalChannel, os.Interrupt, syscall.SIGTERM)
+	// SIGHUP: the terminal the window was started from is closed
+	signal.Notify(signalChannel, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	// a window that is gone reads no stderr: a line written then must not end the process before the system proxy is
+	// put back. Taken, not ignored: a child would inherit that
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	fmt.Println("READY", bindPath)
 	select {
 	case <-stdinClosed:
@@ -150,8 +154,24 @@ func runPrivate() error {
 		os.Exit(1)
 	})
 	d.Close()
+	d.forgetPrivateCore()
 	watchdog.Stop()
 	return nil
+}
+
+// forgetPrivateCore says that the core ended with its daemon, its system proxy taken away: the next daemon has nothing to
+// put back, and leaves alone what the user set meanwhile.
+func (d *Daemon) forgetPrivateCore() {
+	d.lifecycleAccess.Lock()
+	defer d.lifecycleAccess.Unlock()
+	options, err := loadStartOptions(privateIdentity.UserID)
+	if err == nil && options.WasRunning {
+		options.WasRunning = false
+		err = saveStartOptions(privateIdentity.UserID, options)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		d.logger.Warn("store start options: ", err)
+	}
 }
 
 // preparePrivate makes the user the daemon's owner, and puts back what a daemon that did not end by itself (a power

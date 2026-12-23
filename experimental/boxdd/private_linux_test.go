@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -143,6 +144,13 @@ func TestPrivateDaemon(t *testing.T) {
 	if err = p.Wait(); err != nil {
 		t.Fatalf("%v %s", err, p.stderr.String())
 	}
+	kept, err := filepath.Glob(filepath.Join(directory, "users", "*", startOptionsFileName))
+	if err != nil || len(kept) != 1 {
+		t.Fatal(kept, err)
+	}
+	if content, _ := os.ReadFile(kept[0]); !strings.Contains(string(content), `"was_running":false`) {
+		t.Fatalf("%s", content)
+	}
 	// the next window's: the core of the last one stays stopped
 	p = startPrivate(t, directory, socket, secret)
 	p.ready(t, socket)
@@ -150,9 +158,15 @@ func TestPrivateDaemon(t *testing.T) {
 	if _, err = client.GetDaemonInfo(ctx, &emptypb.Empty{}); err != nil {
 		t.Fatal(err)
 	}
-	kept, err := filepath.Glob(filepath.Join(directory, "users", "*", startOptionsFileName))
-	if err != nil || len(kept) != 1 {
-		t.Fatal(kept, err)
+	if _, err = client.StartService(ctx, &StartServiceRequest{ConfigContent: `{"outbounds":[{"type":"direct"}]}`}); err != nil {
+		t.Fatal(err)
+	}
+	// its terminal closed: it ends as with its window
+	if err = p.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.Wait(); err != nil {
+		t.Fatalf("%v %s", err, p.stderr.String())
 	}
 	if content, _ := os.ReadFile(kept[0]); !strings.Contains(string(content), `"was_running":false`) {
 		t.Fatalf("%s", content)
