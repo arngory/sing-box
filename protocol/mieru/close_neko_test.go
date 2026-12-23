@@ -43,7 +43,21 @@ func TestNekoMieruClosedWithBox(t *testing.T) {
 			go relay(conn, fmt.Sprint("127.0.0.1:", port))
 		}
 	}()
-	baseline := len(mieruGoroutines())
+	// the server's own goroutines, once each of them runs: counted before, one is missing from the baseline and is
+	// taken for the client's later
+	var baseline int
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		server := mieruGoroutines()
+		all := strings.Join(server, "\n")
+		if strings.Contains(all, "(*Mux).Accept(") && strings.Contains(all, "(*Mux).acceptUnderlayLoop.func1(") &&
+			strings.Contains(all, "NewMux.func1(") {
+			baseline = len(server)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the server's goroutines do not run: ", all)
+		}
+	}
 
 	ctx := include.Context(context.Background())
 	var options option.Options
