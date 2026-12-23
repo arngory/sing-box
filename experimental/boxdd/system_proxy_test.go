@@ -9,9 +9,11 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/daemon"
+	"github.com/sagernet/sing-box/experimental/libbox"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/service/oomkiller"
 	"github.com/sagernet/sing-box/service/powerreport"
 
 	"google.golang.org/grpc"
@@ -30,8 +32,8 @@ type recordingPlatform struct {
 	adapter.PlatformInterface
 	calls []string
 	// set: a system proxy is there (Set made one, Reset took it away); takenByCore: the core's TUN made one; failSet:
-	// Set fails
-	set, takenByCore, failSet bool
+	// Set fails; failReset: Reset does
+	set, takenByCore, failSet, failReset bool
 }
 
 func (p *recordingPlatform) note(format string, args ...any) {
@@ -50,6 +52,9 @@ func (p *recordingPlatform) ProcessPlatformOptions(options option.TunPlatformOpt
 
 func (p *recordingPlatform) ResetPlatformOptions() error {
 	p.note("reset")
+	if p.failReset {
+		return os.ErrPermission
+	}
 	p.set = false
 	return nil
 }
@@ -278,5 +283,30 @@ func TestNekoSystemProxyRefused(t *testing.T) {
 	err = again.StartService(caller("1000"), config, proxy, nil)
 	if status.Code(err) != codes.InvalidArgument || again.startedService.Instance() != nil {
 		t.Fatalf("beside a TUN's: %v, the core running %v", err, again.startedService.Instance() != nil)
+	}
+}
+
+// The private daemon's end: with its system proxy taken away, the next one has nothing to put back; where it was not, the
+// next one is still told to (preparePrivate).
+func TestPrivateForgetsItsCore(t *testing.T) {
+	const config = `{"log": {"level": "error"}, "outbounds": [{"type": "direct", "tag": "direct"}]}`
+	before := privateIdentity
+	previous := workingDirectory
+	privateIdentity, workingDirectory = peerIdentity{UserID: "1000"}, t.TempDir()
+	t.Cleanup(func() { privateIdentity, workingDirectory = before, previous })
+	for _, failReset := range []bool{false, true} {
+		d, platform := proxyDaemon(t, "1000")
+		d.server = grpc.NewServer()
+		d.oomRecorder = oomkiller.NewRecorder(libbox.OOMRecorderOptions(d.startedService))
+		d.oomRecorder.Start()
+		if err := d.StartService(caller("1000"), config, &SystemProxy{Server: "127.0.0.1", Port: 2080}, nil); err != nil {
+			t.Fatal(err)
+		}
+		platform.failReset = failReset
+		d.Close()
+		d.forgetPrivateCore()
+		if options, err := loadStartOptions("1000"); err != nil || options.WasRunning != failReset || platform.set != failReset {
+			t.Fatalf("the reset fails %v: %+v, a proxy left %v, %v", failReset, options, platform.set, err)
+		}
 	}
 }

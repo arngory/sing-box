@@ -38,6 +38,7 @@ type Daemon struct {
 	runtimeWorkingDirectory string
 	lifecycleAccess         sync.Mutex
 	closed                  bool
+	closeResetError         error // niko: the system proxy Close could not take away (private.go)
 	peerAccess              sync.Mutex
 	peerConnections         map[peerConnection]peerIdentity
 	platform                daemonPlatform
@@ -314,7 +315,7 @@ func (d *Daemon) Close() {
 	d.server.Stop()
 	d.lifecycleAccess.Lock()
 	if d.platform != nil {
-		_ = d.platform.ResetPlatformOptions()
+		d.closeResetError = d.platform.ResetPlatformOptions()
 	}
 	_ = d.startedService.CloseService()
 	d.startedService.Close()

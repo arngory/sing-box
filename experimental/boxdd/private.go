@@ -160,10 +160,14 @@ func runPrivate() error {
 }
 
 // forgetPrivateCore says that the core ended with its daemon, its system proxy taken away: the next daemon has nothing to
-// put back, and leaves alone what the user set meanwhile.
+// put back, and leaves alone what the user set meanwhile. Where it could not be taken away, the next daemon does it.
 func (d *Daemon) forgetPrivateCore() {
 	d.lifecycleAccess.Lock()
 	defer d.lifecycleAccess.Unlock()
+	if d.closeResetError != nil {
+		d.logger.Error("the system proxy was not taken away: ", d.closeResetError)
+		return
+	}
 	options, err := loadStartOptions(privateIdentity.UserID)
 	if err == nil && options.WasRunning {
 		options.WasRunning = false
