@@ -44,6 +44,7 @@ func (h *managedHandler) ServiceReload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	h.daemon.lifecycleSteps.Add(1)
 	err = h.daemon.startServiceLocked(ctx, ownerUserID, configContent, options)
 	if err != nil {
 		return err

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -38,7 +39,8 @@ type Daemon struct {
 	runtimeWorkingDirectory string
 	lifecycleAccess         sync.Mutex
 	closed                  bool
-	closeResetError         error // niko: the system proxy Close could not take away (private.go)
+	lifecycleSteps          atomic.Uint64 // niko: Host.Lifecycle
+	closeResetError         error         // niko: the system proxy Close could not take away (private.go)
 	peerAccess              sync.Mutex
 	peerConnections         map[peerConnection]peerIdentity
 	platform                daemonPlatform
@@ -273,6 +275,7 @@ func (d *Daemon) startServiceLocked(ctx context.Context, ownerUserID string, con
 }
 
 func (d *Daemon) stopServiceLocked(ownerUserID string) error {
+	d.lifecycleSteps.Add(1)
 	options, err := loadStartOptions(ownerUserID)
 	if err != nil && !os.IsNotExist(err) {
 		return err

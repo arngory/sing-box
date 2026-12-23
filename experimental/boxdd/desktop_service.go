@@ -96,6 +96,7 @@ func (d *Daemon) startServiceFor(ctx context.Context, identity peerIdentity, con
 			return err
 		}
 	}
+	d.lifecycleSteps.Add(1)
 	err = d.preparePlatformOwnerLocked(identity)
 	if err != nil {
 		return err

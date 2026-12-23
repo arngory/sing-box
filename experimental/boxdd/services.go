@@ -87,6 +87,10 @@ type Host interface {
 	// A guard is asked under that lock, before anything of the running core is touched, and its error is the answer: a
 	// start of the service's own sees there a stop of the user's that held the lock before it. nil: none.
 	StartService(ctx context.Context, configContent string, systemProxy *SystemProxy, guard func() error) error
+	// Lifecycle counts what was asked of the core under the lifecycle lock, whatever came of it: each start or reload
+	// (once its guard let it go on) and each stop. A service that starts the core by itself tells so, in its guard, that
+	// the user stopped or started it since: one more than it had seen is its own start's.
+	Lifecycle() uint64
 	// Private: the daemon runs without a service, as the user whose window started it (private.go): it can open no TUN.
 	Private() bool
 }
@@ -214,6 +218,8 @@ func (d *Daemon) Private() bool {
 func (d *Daemon) UserDirectory(userID string) string {
 	return userWorkingDirectory(userID)
 }
+
+func (d *Daemon) Lifecycle() uint64 { return d.lifecycleSteps.Load() }
 
 func (d *Daemon) StartService(ctx context.Context, configContent string, systemProxy *SystemProxy, guard func() error) error {
 	identity, err := peerIdentityFromContext(ctx)

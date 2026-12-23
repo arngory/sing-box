@@ -273,13 +273,14 @@ func TestNekoHostStartService(t *testing.T) {
 
 	// a guard that refuses: its error, asked under the lifecycle lock, the core as it was
 	refused := status.Error(codes.Aborted, "stopped meanwhile")
+	steps := d.Lifecycle()
 	if err := d.StartService(verified("1000"), config, nil, func() error {
 		if d.lifecycleAccess.TryLock() {
 			d.lifecycleAccess.Unlock()
 			t.Error("the guard is asked without the lifecycle lock")
 		}
 		return refused
-	}); err != refused || d.startedService.Instance() != running {
+	}); err != refused || d.startedService.Instance() != running || d.Lifecycle() != steps {
 		t.Fatalf("a guard's refusal: %v", err)
 	}
 
@@ -289,6 +290,13 @@ func TestNekoHostStartService(t *testing.T) {
 	}
 	if d.startedService.Instance() != nil {
 		t.Fatal("a core runs after a refused config")
+	}
+	// counted, as a stop is, of no core too
+	d.lifecycleAccess.Lock()
+	err := (&managedHandler{daemon: d}).ServiceStop()
+	d.lifecycleAccess.Unlock()
+	if err != nil || d.Lifecycle() != steps+2 {
+		t.Fatalf("%d steps after %d: %v", d.Lifecycle(), steps, err)
 	}
 	if options, err := loadStartOptions("1000"); err != nil || options.WasRunning {
 		t.Fatalf("options after a refused config %+v: %v", options, err)
