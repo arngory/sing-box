@@ -824,6 +824,7 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
 			if b.bytesInFlight < b.probeRttCongestionWindow()+congestion.MaxPacketBufferSize {
 				b.exitProbeRttAt = now.Add(probeRttTime)
 				b.probeRttRoundPassed = false
+				b.currentRoundTripEnd = b.lastSentPacket
 			}
 		} else {
 			if isRoundStart {
