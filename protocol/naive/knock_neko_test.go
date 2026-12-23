@@ -79,7 +79,7 @@ type knockHandler struct {
 }
 
 func (h *knockHandler) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	return adapter.JudgeFlow(h.router, "tun-in", C.TypeTun, network, source, destination, firstPacket)
+	return adapter.JudgeFlow(h.router, adapter.InboundContext{Inbound: "tun-in", InboundType: C.TypeTun}, network, source, destination, firstPacket)
 }
 
 func (h *knockHandler) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
