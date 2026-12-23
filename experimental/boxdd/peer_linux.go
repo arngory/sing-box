@@ -35,6 +35,10 @@ func platformServerOptions(daemon *Daemon) ([]grpc.ServerOption, error) {
 	if listenAddress != "" {
 		return nil, nil
 	}
+	// niko: the private daemon's window (private.go)
+	if privateMode {
+		return privateServerOptions(daemon), nil
+	}
 	return []grpc.ServerOption{grpc.Creds(&linuxTransportCredentials{daemon: daemon})}, nil
 }
 
@@ -110,10 +114,14 @@ func linuxPeerIdentity(connection net.Conn) (peerIdentity, error) {
 		return peerIdentity{}, E.Cause(err, "identify daemon peer process")
 	}
 	return peerIdentity{
-		UserID:           strconv.FormatUint(uint64(peerCredentials.Uid), 10),
+		UserID:           formatUserID(peerCredentials.Uid),
 		ProcessID:        processID,
 		ProcessStartTime: processStartTime,
 	}, nil
+}
+
+func formatUserID(userID uint32) string {
+	return strconv.FormatUint(uint64(userID), 10)
 }
 
 func linuxProcessStartTime(processID uint32) (uint64, error) {

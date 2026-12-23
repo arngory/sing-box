@@ -16,7 +16,8 @@ func registerSecurityPolicy(ctx context.Context, daemon *Daemon) {
 }
 
 func insecureModeAvailable() bool {
-	return true
+	// niko: an administrator's choice for the service, not the private daemon's (private.go)
+	return !privateMode
 }
 
 func insecureModePlatformName() string {

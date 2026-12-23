@@ -114,6 +114,9 @@ func (d *Daemon) listen() (net.Listener, error) {
 		d.logger.Warn("listening on TCP address ", listenAddress, ": development only, no access control")
 		return net.Listen("tcp", listenAddress)
 	}
+	if privateMode {
+		return privateListener, nil
+	}
 	return listenEndpoint()
 }
 
@@ -129,7 +132,10 @@ func (d *Daemon) Start() error {
 			d.logger.Error("serve: ", serveError)
 		}
 	}()
-	go d.restore()
+	// niko: the private daemon starts no core by itself (private.go)
+	if !privateMode {
+		go d.restore()
+	}
 	return nil
 }
 

@@ -49,6 +49,10 @@ func (s *desktopService) InstallUpdate(ctx context.Context, request *InstallUpda
 	if err != nil {
 		return nil, err
 	}
+	// niko: a private daemon has no rights to install with (private.go)
+	if privateMode {
+		return nil, status.Error(codes.FailedPrecondition, "a daemon without a service installs no updates")
+	}
 	return s.daemon.installUpdate(identity, request.InstallerPath)
 }
 

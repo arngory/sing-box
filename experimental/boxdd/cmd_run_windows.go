@@ -35,7 +35,7 @@ func runService() (bool, error) {
 }
 
 func preparePlatformWorkingDirectory() error {
-	if listenAddress != "" {
+	if ownUserDaemon() {
 		return os.MkdirAll(workingDirectory, 0o700)
 	}
 	serviceWorkingDirectory, err := resolveWindowsServiceWorkingDirectory(

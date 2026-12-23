@@ -50,6 +50,10 @@ func platformServerOptions(daemon *Daemon) ([]grpc.ServerOption, error) {
 	if listenAddress != "" {
 		return nil, nil
 	}
+	// niko: the private daemon's window (private.go)
+	if privateMode {
+		return privateServerOptions(daemon), nil
+	}
 	transportCredentials := &windowsTransportCredentials{daemon: daemon}
 	err := transportCredentials.initializeServerIdentity()
 	if err != nil {

@@ -85,6 +85,8 @@ type Host interface {
 	// TUN's platform.http_proxy is (SystemProxy). PermissionDenied when another user owns the daemon; the core's own
 	// error for a config it refuses. It takes the lifecycle lock: a method that calls it is not PolicyOwner's.
 	StartService(ctx context.Context, configContent string, systemProxy *SystemProxy) error
+	// Private: the daemon runs without a service, as the user whose window started it (private.go): it can open no TUN.
+	Private() bool
 }
 
 // Caller is who called an added service's method, as the daemon verified it.
@@ -201,6 +203,10 @@ func callerFromContext(ctx context.Context) (Caller, error) {
 		Directory:   userWorkingDirectory(identity.UserID),
 		Development: !verified,
 	}, nil
+}
+
+func (d *Daemon) Private() bool {
+	return privateMode
 }
 
 func (d *Daemon) UserDirectory(userID string) string {

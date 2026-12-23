@@ -189,7 +189,7 @@ func (p *windowsPlatformInterface) CloseNeighborMonitor(listener adapter.Neighbo
 }
 
 func (p *windowsPlatformInterface) UsePlatformShell() bool {
-	return listenAddress == ""
+	return !ownUserDaemon()
 }
 
 func (p *windowsPlatformInterface) CheckPlatformShell() error {
@@ -255,7 +255,7 @@ func (p *windowsPlatformInterface) PrepareOwner(identity peerIdentity) error {
 	defer p.access.Unlock()
 	// niko: the owner's proxy settings left kept by a crash, put back (system_proxy_windows.go)
 	defer p.recoverKeptProxyLocked()
-	if listenAddress != "" {
+	if ownUserDaemon() {
 		p.ownerUserID = identity.UserID
 		p.sessionID = identity.SessionID
 		return p.applySystemProxyLocked()
@@ -286,7 +286,7 @@ func (p *windowsPlatformInterface) RestoreOwner(state ownerState) error {
 	defer p.recoverKeptProxyLocked()
 	p.ownerUserID = state.UserID
 	p.sessionID = state.SessionID
-	if listenAddress != "" {
+	if ownUserDaemon() {
 		return nil
 	}
 	if state.SessionID == 0 {
@@ -440,7 +440,7 @@ func (p *windowsPlatformInterface) applySystemProxyLocked() error {
 }
 
 func (p *windowsPlatformInterface) runUserOperationLocked(operation func() error) error {
-	if listenAddress != "" {
+	if ownUserDaemon() {
 		return operation()
 	}
 	if p.token == 0 {
