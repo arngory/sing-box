@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unsafe"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -30,14 +31,16 @@ func (d *Daemon) installUpdate(identity peerIdentity, installerPath string) (*In
 	if installerPath == "" {
 		return nil, status.Error(codes.InvalidArgument, "missing update installer path")
 	}
-	// niko: a share is read with the computer's own account, and its server says each time anew what the file is
-	if volume := filepath.VolumeName(installerPath); len(volume) != 2 || volume[1] != ':' || !filepath.IsAbs(installerPath) {
-		return nil, status.Error(codes.InvalidArgument, "the update installer is not on a drive of this computer")
-	}
 	err := d.refuseOthersCore(identity.UserID)
 	if err != nil {
 		return nil, err
 	}
+	// niko: before the update is taken for under way: whoever gave the file can hold up its opening
+	given, err := openGivenInstaller(installerPath)
+	if err != nil {
+		return nil, err
+	}
+	defer given.Close()
 	platform := d.platform.(*windowsPlatformInterface)
 	platform.updateAccess.Lock()
 	if platform.updateInProgress {
@@ -59,7 +62,7 @@ func (d *Daemon) installUpdate(identity peerIdentity, installerPath string) (*In
 
 	// niko: what is checked and run is the service's own copy, which the user who gave the file cannot change. The
 	// installer reads itself again by its path once it runs, when no handle of ours holds a file in the user's folder
-	copied, err := copyUpdateInstaller(installerPath)
+	copied, err := copyUpdateInstaller(given)
 	if err != nil {
 		return nil, E.Cause(err, "copy update installer")
 	}
@@ -101,6 +104,11 @@ func (d *Daemon) installUpdate(identity peerIdentity, installerPath string) (*In
 	if !newer {
 		return &InstallUpdateResponse{Result: InstallUpdateResult_INSTALL_UPDATE_RESULT_NOT_NEWER}, nil
 	}
+	// niko: another user may have connected meanwhile
+	err = d.refuseOthersCore(identity.UserID)
+	if err != nil {
+		return nil, err
+	}
 	installerProcess, err := launchUpdateInstaller(installerFinalPath, identity.SessionID)
 	if err != nil {
 		return nil, E.Cause(err, "launch update installer")
@@ -120,13 +128,50 @@ func updateCopyDirectory() string { return filepath.Join(workingDirectory, "upda
 // removeUpdateCopy: one that still runs stays, for the service's next start.
 func removeUpdateCopy() { _ = os.RemoveAll(updateCopyDirectory()) }
 
-func copyUpdateInstaller(path string) (string, error) {
+// updateCopyKept is how long an installer that starts the service may still run after that.
+const updateCopyKept = 5 * time.Minute
+
+// sweepUpdateCopy removes the installer that brought this version: at once, and, as it usually runs still, once it has
+// ended.
+func (p *windowsPlatformInterface) sweepUpdateCopy() {
+	removeUpdateCopy()
+	time.AfterFunc(updateCopyKept, func() {
+		p.updateAccess.Lock()
+		defer p.updateAccess.Unlock()
+		if !p.updateInProgress {
+			removeUpdateCopy()
+		}
+	})
+}
+
+// onDrive: a path on a drive with a letter. A share is read with the computer's own account.
+func onDrive(path string) bool {
+	volume := filepath.VolumeName(path)
+	return len(volume) == 2 && volume[1] == ':' && filepath.IsAbs(path)
+}
+
+func openGivenInstaller(path string) (*os.File, error) {
+	errNotHere := status.Error(codes.InvalidArgument, "the update installer is not on a drive of this computer")
+	if !onDrive(path) {
+		return nil, errNotHere
+	}
 	handle, err := openLockedExecutable(path)
 	if err != nil {
-		return "", err
+		return nil, E.Cause(err, "open update installer")
 	}
-	source := os.NewFile(uintptr(handle), path)
-	defer source.Close()
+	// where a link led
+	finalPath, err := finalWindowsPath(handle)
+	if err == nil && !onDrive(finalPath) {
+		err = errNotHere
+	}
+	if err != nil {
+		windows.CloseHandle(handle)
+		return nil, err
+	}
+	return os.NewFile(uintptr(handle), path), nil
+}
+
+func copyUpdateInstaller(source *os.File) (string, error) {
 	information, err := source.Stat()
 	if err != nil {
 		return "", err
