@@ -266,7 +266,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			// §4.2: a profile without pins and without its own leaf binds nothing
 			logger.Warn("attest: the profile has neither pins nor its own leaf certificate, it stays unattested")
 		default:
-			attest, err = newAttester(ctx, logger, tag, options.Attest, binding, app)
+			attest, err = newAttester(ctx, logger, tag, options.Attest, binding, len(options.ExactCertificates) > 0, app)
 			if err != nil {
 				return nil, err
 			}

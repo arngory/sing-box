@@ -203,7 +203,9 @@ type attester struct {
 	nodeIDHex    string
 	binding      [sha256.Size]byte
 	listsVersion uint64
-	wake         chan struct{}
+	// exact: the server's certificates are the subscription's own list (a relay's entry)
+	exact bool
+	wake  chan struct{}
 
 	access sync.Mutex
 	// until is on the wall clock: the monotonic one stands still while the device sleeps (§4.1)
@@ -234,7 +236,7 @@ type attestFlight struct {
 	err        error
 }
 
-func newAttester(ctx context.Context, logger logger.ContextLogger, outbound string, options *option.NaiveAttestOptions, binding [sha256.Size]byte, app adapter.NikoAttest) (*attester, error) {
+func newAttester(ctx context.Context, logger logger.ContextLogger, outbound string, options *option.NaiveAttestOptions, binding [sha256.Size]byte, exact bool, app adapter.NikoAttest) (*attester, error) {
 	nodeID, err := hex.DecodeString(options.NodeID)
 	if err != nil || len(nodeID) != 16 {
 		return nil, E.New("attest: node_id is not 32 hex digits")
@@ -251,6 +253,7 @@ func newAttester(ctx context.Context, logger logger.ContextLogger, outbound stri
 		binding:      binding,
 		listsVersion: options.ListsVersion,
 		untagged:     options.UnattestedDeny,
+		exact:        exact,
 		wake:         make(chan struct{}, 1),
 	}, nil
 }
@@ -510,6 +513,11 @@ func (a *attester) proveOnce(ctx context.Context, generation uint64) error {
 		if status[0] == 0x01 || status[0] == 0x03 {
 			// the key is unknown to the exit, or its verdict no longer fits: the app registers again (§4.2)
 			a.app.AttestRegister(a.nodeIDHex)
+		}
+		if status[0] == 0x02 && a.exact {
+			// a relay's entry holds another set of certificates than the profile: the subscription is old
+			// (relay-entry-v1 §13), and the app fetches it on this word, at most once an hour
+			a.app.AttestRefused(a.outbound, refusedAttest, false)
 		}
 		return attestStatusError(status[0])
 	}

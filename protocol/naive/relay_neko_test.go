@@ -235,3 +235,27 @@ func TestNekoRelayGivenUp(t *testing.T) {
 		t.Fatal("UDP taken")
 	}
 }
+
+// The entry holds another set of certificates than the profile, though it shows one of the profile's: the app hears
+// that its subscription is old. A node, whose binding is a pin, says nothing to it.
+func TestNekoRelayOldCertificates(t *testing.T) {
+	node, app, leaf := relayEntry(t)
+	node.binding = make([]byte, sha256.Size)
+	outbound := relayClient(t, node.port, leaf, app, "")
+	if err := attestEcho(t, outbound, "bank-inside"); err == nil {
+		t.Fatal("taken with another set of certificates")
+	}
+	if heard := app.heard(); len(heard) == 0 || heard[0] != "attest" {
+		t.Fatal("the app heard ", heard)
+	}
+
+	pki, other := nekoMakePKI(t), newAttestApp(t)
+	pinned := &attestNode{key: &other.key.PublicKey, keyID: other.keyID, binding: make([]byte, sha256.Size)}
+	startAttestNode(t, pki, pinned)
+	if err := attestEcho(t, attestClient(t, pki, pinned.port, other), ""); err != nil {
+		t.Fatal(err)
+	}
+	if pinned.proofs.Load() == 0 || len(other.heard()) > 0 {
+		t.Fatal("proofs ", pinned.proofs.Load(), ", the app heard ", other.heard())
+	}
+}
