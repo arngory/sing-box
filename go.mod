@@ -217,6 +217,8 @@ require (
 
 replace github.com/sagernet/sing-quic => ./third_party/sing-quic
 
+replace github.com/sagernet/quic-go => ./third_party/quic-go
+
 replace github.com/sagernet/wireguard-go => ./third_party/wireguard-go
 
 replace masterdnsvpn-go => ./third_party/masterdnsvpn
