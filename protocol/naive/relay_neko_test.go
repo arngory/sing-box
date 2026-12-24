@@ -135,6 +135,14 @@ func TestNekoRelayAnswers(t *testing.T) {
 			if down := node.flows.Load() == asked; down != test.down {
 				t.Fatalf("the next flow: down %t", down)
 			}
+			if test.status == 503 {
+				// the relay's helper restarts: asked again some seconds later
+				time.Sleep(5500 * time.Millisecond)
+				_ = attestEcho(t, outbound, "bank-inside")
+				if node.flows.Load() == asked {
+					t.Fatal("not asked again soon")
+				}
+			}
 		})
 	}
 }
@@ -325,7 +333,7 @@ func TestNekoRelayLearnsKey(t *testing.T) {
 	node, app, leaf := relayEntry(t)
 	node.learning.Store(true)
 	outbound := relayClient(t, node.port, leaf, app, "")
-	if err := attestEcho(t, outbound, "bank-inside"); err == nil || !adapter.IsEntryUnknown(err) {
+	if err := attestEcho(t, outbound, "bank-inside"); err == nil || !adapter.IsEntryPassing(err) {
 		t.Fatalf("an unknown key: %v", err)
 	}
 	node.learning.Store(false)
@@ -625,5 +633,140 @@ func TestNekoRelayDiesAfterProof(t *testing.T) {
 	started := time.Now()
 	if err := attestEcho(t, relayClient(t, port, leaf, app, ""), "bank-inside"); err != nil || time.Since(started) > 9*time.Second {
 		t.Fatalf("after %s: %v", time.Since(started), err)
+	}
+}
+
+// An upload fills a slow link, and a new flow's request waits behind it in the socket's queue: nothing comes from the
+// entry, but the queue moves, so the connection lives and the upload goes on. A queue that stands still is a dead
+// connection as before.
+func TestNekoRelaySlowUpload(t *testing.T) {
+	for _, dies := range []bool{false, true} {
+		t.Run("dies "+strconv.FormatBool(dies), func(t *testing.T) {
+			node, app, leaf := relayEntry(t)
+			var slow, dead atomic.Bool
+			var links atomic.Int32
+			over := make(chan struct{})
+			t.Cleanup(func() { close(over) })
+			port := relayLink(t, node, func(to, from net.Conn, number int, down bool) {
+				defer to.Close()
+				if !down {
+					links.Add(1)
+					_ = from.(*net.TCPConn).SetReadBuffer(8 << 10)
+				}
+				buffer := make([]byte, 2400)
+				for {
+					if number == 1 && dead.Load() {
+						<-over
+						return
+					}
+					n, err := from.Read(buffer)
+					if n > 0 {
+						if !down && number == 1 && slow.Load() {
+							time.Sleep(100 * time.Millisecond)
+						}
+						_, _ = to.Write(buffer[:n])
+					}
+					if err != nil {
+						return
+					}
+				}
+			})
+			const size = 300 << 10
+			sink, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sink.Close()
+			got := make(chan int64, 1)
+			go func() {
+				conn, acceptErr := sink.Accept()
+				if acceptErr != nil {
+					return
+				}
+				defer conn.Close()
+				n, _ := io.CopyN(io.Discard, conn, size)
+				got <- n
+			}()
+			outbound := relayClient(t, port, leaf, app, "")
+			destination := M.SocksaddrFromNet(sink.Addr())
+			upload, err := outbound.DialContext(adapter.WithContext(context.Background(), &adapter.InboundContext{Destination: destination, NikoAppSet: "bank-inside"}), "tcp", destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer upload.Close()
+			slow.Store(true)
+			go func() {
+				_, _ = upload.Write(make([]byte, size))
+			}()
+			time.Sleep(300 * time.Millisecond)
+			dead.Store(dies)
+			started := time.Now()
+			second := make(chan error, 1)
+			go func() { second <- attestEcho(t, outbound, "bank-inside") }()
+			if dies {
+				if err = <-second; err != nil || time.Since(started) > 9*time.Second || links.Load() != 2 {
+					t.Fatalf("after %s, %d connections: %v", time.Since(started), links.Load(), err)
+				}
+				return
+			}
+			select {
+			case n := <-got:
+				if n != size || links.Load() != 1 {
+					t.Fatalf("the upload was cut at %d of %d, %d connections", n, size, links.Load())
+				}
+			case <-time.After(40 * time.Second):
+				t.Fatal("the upload did not arrive")
+			}
+			slow.Store(false)
+			<-second
+		})
+	}
+}
+
+// A connection whose last stream was a proof's ends after entryLinger too.
+func TestNekoRelayLingerAfterProof(t *testing.T) {
+	for _, name := range []string{"a proof without a flow", "a proof that outlives the flow"} {
+		t.Run(name, func(t *testing.T) {
+			// after the box is closed: its timer may read it to the end
+			t.Cleanup(naive.NekoSetEntryLinger(time.Second))
+			node, app, leaf := relayEntry(t)
+			var silent atomic.Bool
+			if name != "a proof without a flow" {
+				app.delay = time.Second
+				node.answer = func(w http.ResponseWriter, r *http.Request) {
+					if !silent.Load() {
+						node.relay(w, r)
+						return
+					}
+					time.Sleep(3500 * time.Millisecond)
+					relayAnswer(504, "", "")(w, r)
+				}
+			}
+			var open atomic.Int32
+			port := relayLink(t, node, func(to, from net.Conn, number int, down bool) {
+				if !down {
+					open.Add(1)
+					defer open.Add(-1)
+				}
+				defer to.Close()
+				_, _ = io.Copy(to, from)
+			})
+			outbound := relayClient(t, port, leaf, app, "")
+			if name == "a proof without a flow" {
+				node.learning.Store(true)
+				_ = attestEcho(t, outbound, "bank-inside")
+			} else {
+				if err := attestEcho(t, outbound, "bank-inside"); err != nil {
+					t.Fatal(err)
+				}
+				silent.Store(true)
+				_ = attestEcho(t, outbound, "bank-inside")
+			}
+			for started := time.Now(); open.Load() != 0; time.Sleep(50 * time.Millisecond) {
+				if time.Since(started) > 5*time.Second {
+					t.Fatal("the connection stays: ", open.Load())
+				}
+			}
+		})
 	}
 }

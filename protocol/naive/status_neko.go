@@ -72,9 +72,15 @@ func (e *answeredError) EntryAnswered() {}
 func (e *answeredError) Unwrap() error { return e.error }
 
 // refusedError is the server's own refusal of the device, by another status than app-attest's (adapter.EntryRefusal)
-type refusedError struct{ error }
+type refusedError struct {
+	error
+	// a 503: the relay's helper is not there for the moment (relay-entry-v1), adapter.EntryPassing
+	passing bool
+}
 
 func (e *refusedError) EntryRefused() bool { return true }
+
+func (e *refusedError) EntryPassing() bool { return e.passing }
 
 func (e *refusedError) Unwrap() error { return e.error }
 
@@ -157,7 +163,7 @@ func (c *statusConn) refusal(headers map[string]string) error {
 		if status == "429" {
 			err = &answeredError{err}
 		} else {
-			err = &refusedError{err}
+			err = &refusedError{error: err, passing: status == "503"}
 		}
 	}
 	c.refused.Store(&statusError{err})

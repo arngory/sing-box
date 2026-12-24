@@ -128,8 +128,8 @@ type attestStatusError byte
 // EntryRefused: of the phone, not of a destination (adapter.EntryRefusal)
 func (e attestStatusError) EntryRefused() bool { return true }
 
-// EntryUnknown: adapter.EntryUnknown
-func (e attestStatusError) EntryUnknown() bool { return e == 0x01 }
+// EntryPassing: a relay learns a new key from its node some seconds after the registration (adapter.EntryPassing)
+func (e attestStatusError) EntryPassing() bool { return e == 0x01 }
 
 func (e attestStatusError) Error() string {
 	switch e {
@@ -542,15 +542,15 @@ func (a *attester) proveOnce(ctx context.Context, flight *attestFlight, refused 
 		close(flight.answered)
 	}
 	if status := headers[":status"]; status != "200" {
-		return nil, &refusedError{E.New("attest: the node answered ", status, " to the proof stream")}
+		return nil, &refusedError{error: E.New("attest: the node answered ", status, " to the proof stream"), passing: status == "503"}
 	}
 	nonce, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(strings.TrimSpace(headerValue(headers, attestNonceHeader)), "="))
 	if err != nil || len(nonce) != attestNonceSize {
-		return nil, &refusedError{E.New("attest: no nonce of 32 bytes in the answer")}
+		return nil, &refusedError{error: E.New("attest: no nonce of 32 bytes in the answer")}
 	}
 	keyID, signature, err := a.app.AttestSign(a.nodeIDHex, attestMessage(nonce, a.nodeID, a.binding))
 	if err != nil {
-		return nil, &refusedError{E.Cause(err, "attest: sign")}
+		return nil, &refusedError{error: E.Cause(err, "attest: sign")}
 	}
 	if refused != nil && bytes.Equal(keyID, refused) {
 		// no key before this one
@@ -558,7 +558,7 @@ func (a *attester) proveOnce(ctx context.Context, flight *attestFlight, refused 
 	}
 	frame, err := attestFrame(keyID, signature)
 	if err != nil {
-		return nil, &refusedError{err}
+		return nil, &refusedError{error: err}
 	}
 	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
 		conn.SetDeadline(deadline)
@@ -621,7 +621,18 @@ func (h *Outbound) EntryAlive(ctx context.Context) error {
 	if h.attest == nil {
 		return nil
 	}
-	return h.attest.alive(ctx, h.EntryHeard)
+	before, _ := h.entrySent()
+	err := h.attest.alive(ctx, h.EntryHeard)
+	if err == nil {
+		return nil
+	}
+	// an upload that fills a slow link holds the question back in the socket's queue: the queue moves, so the
+	// connection is no dead one
+	if acked, waiting := h.entrySent(); waiting && acked > before {
+		h.heard.Store(time.Now().UnixNano())
+		return nil
+	}
+	return err
 }
 
 // heardConn notes when the server's bytes come, for EntryHeard: a download that fills a slow link holds the answers of

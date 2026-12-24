@@ -43,8 +43,14 @@ var (
 // relayDownFor: an entry that did not take the device is not asked again for this long
 var relayDownFor = 30 * time.Second
 
-// relayUnknownFor: the same for an entry that does not know the phone's key yet (adapter.EntryUnknown)
-var relayUnknownFor = 5 * time.Second
+// relayPassingFor: the same for a refusal that ends by itself in seconds (adapter.EntryPassing). One that has gone on for
+// relayPassingLimit is like any other: each question costs the phone a signature. After relayPassingGap without one it
+// counts anew
+var (
+	relayPassingFor   = 5 * time.Second
+	relayPassingLimit = 2 * time.Minute
+	relayPassingGap   = 10 * time.Minute
+)
 
 // Relay leads flows to a relay's own entry, and to the fallback where the entry does not take them: it is silent,
 // refuses TLS or the password, or answers 403 with Niko-Refused. The destination's own refusal is the flow's answer,
@@ -67,6 +73,8 @@ type Relay struct {
 	downWhy   error
 	// downUnready: it was not ready in time; a proof that came after all ends that
 	downUnready bool
+	// passingSince: when the refusals of adapter.EntryPassing in a row began
+	passingSince time.Time
 	// network goes up with each new network and each reset of the entry's connections: a failure on the ones before
 	// says nothing of the ones now
 	network uint64
@@ -163,6 +171,7 @@ func (r *Relay) setWorked(network uint64) {
 	defer r.access.Unlock()
 	if r.network == network {
 		r.worked = true
+		r.passingSince = time.Time{}
 	}
 }
 
@@ -173,11 +182,16 @@ func (r *Relay) setDown(network uint64, unready bool, why error) bool {
 	if r.network != network {
 		return false
 	}
-	downFor := relayDownFor
-	if adapter.IsEntryUnknown(why) {
-		downFor = relayUnknownFor
+	now, downFor := time.Now().Round(0), relayDownFor
+	if adapter.IsEntryPassing(why) {
+		if r.passingSince.IsZero() || now.Sub(r.downUntil) > relayPassingGap {
+			r.passingSince = now
+		}
+		if now.Sub(r.passingSince) < relayPassingLimit {
+			downFor = relayPassingFor
+		}
 	}
-	r.downUntil = time.Now().Round(0).Add(downFor)
+	r.downUntil = now.Add(downFor)
 	r.downWhy = why
 	r.downUnready = unready
 	return true

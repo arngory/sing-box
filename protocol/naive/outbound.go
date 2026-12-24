@@ -70,6 +70,8 @@ type Outbound struct {
 	// timer that ends it, nil while none runs
 	entry  bool
 	linger *time.Timer
+	// neko: the entry's open connections (entrySent), nil for another outbound
+	entryConns *entryConns
 	// neko: icmp-v1, nil without the icmp option
 	icmp *nikoicmp.Port
 	// neko: a TCP dial waits for the proxy's answer (the await_dial option)
@@ -161,7 +163,14 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		desyncOptions = udpdesync.Options{}
 	}
 	// neko: names-v1, the node's name to the knock as it is (nodeDialer), not looked up before it
-	cronetDialer := udpdesync.WrapSocketDialer(newNodeDialer(ctx, outboundDialer, options.Detour, serverAddress), desyncOptions, logger)
+	socketDialer := newNodeDialer(ctx, outboundDialer, options.Detour, serverAddress)
+	// neko: a relay's entry, whose sockets say whether an upload moves (entry_conn_neko.go)
+	var conns *entryConns
+	if len(options.ExactCertificates) > 0 {
+		conns = &entryConns{Dialer: socketDialer}
+		socketDialer = conns
+	}
+	cronetDialer := udpdesync.WrapSocketDialer(socketDialer, desyncOptions, logger)
 
 	var trustedRootCertificates string
 	if len(options.TLS.Certificate) > 0 {
@@ -356,6 +365,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		awaitDial: options.AwaitDial,
 		attest:    attest,
 		entry:     len(options.ExactCertificates) > 0,
+
+		entryConns: conns,
 	}
 	if uotOptions.Enabled {
 		naiveOutbound.uotClient = &uot.Client{
@@ -670,12 +681,13 @@ func (h *Outbound) releaseStream(keepSession bool) {
 	h.streamAccess.Lock()
 	defer h.streamAccess.Unlock()
 	h.streams--
-	if h.closeIdle && !keepSession && h.streams == 0 {
+	if h.closeIdle && h.streams == 0 {
+		// whatever stream was the last, a proof's too: nothing else would end the connection
 		if h.entry {
 			h.lingerLocked()
-			return
+		} else if !keepSession {
+			h.closeAllConnections()
 		}
-		h.closeAllConnections()
 	}
 }
 
