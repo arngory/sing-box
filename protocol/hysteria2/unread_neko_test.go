@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -18,6 +19,7 @@ func TestNekoUnreadStreamsLeaveOthers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer target.Close()
+	var sent atomic.Int64
 	go func() {
 		for {
 			conn, err := target.Accept()
@@ -27,7 +29,9 @@ func TestNekoUnreadStreamsLeaveOthers(t *testing.T) {
 			go func() {
 				defer conn.Close()
 				for block := make([]byte, 64<<10); ; {
-					if _, err := conn.Write(block); err != nil {
+					n, err := conn.Write(block)
+					sent.Add(int64(n))
+					if err != nil {
 						return
 					}
 				}
@@ -38,6 +42,7 @@ func TestNekoUnreadStreamsLeaveOthers(t *testing.T) {
 	for _, protocol := range []struct{ name, user, client string }{
 		{"hysteria2", `"password":"neko"`, `"password":"neko"`},
 		{"hysteria2 without the parrot", `"password":"neko"`, `"password":"neko","disable_chrome_parrot":true`},
+		{"hysteria2 with a window of its own", `"password":"neko"`, `"password":"neko","connection_receive_window":"64MB"`},
 		{"tuic", `"uuid":"00000000-0000-4000-8000-000000000001"`, `"uuid":"00000000-0000-4000-8000-000000000001"`},
 	} {
 		t.Run(protocol.name, func(t *testing.T) {
@@ -63,8 +68,14 @@ func TestNekoUnreadStreamsLeaveOthers(t *testing.T) {
 					t.Fatal("a paused download has not begun: ", err)
 				}
 			}
-			// the paused ones fill what they may
-			time.Sleep(2 * time.Second)
+			// the paused ones fill what they may: nothing more leaves the target
+			for last, deadline := int64(-1), time.Now().Add(20*time.Second); sent.Load() != last; {
+				if time.Now().After(deadline) {
+					t.Fatal("the paused downloads go on")
+				}
+				last = sent.Load()
+				time.Sleep(time.Second)
+			}
 			conn := nekoSocksConnect(t, socksPort, target.Addr().(*net.TCPAddr))
 			defer conn.Close()
 			conn.SetReadDeadline(time.Now().Add(10 * time.Second))

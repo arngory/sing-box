@@ -77,7 +77,21 @@ func (c *connectionFlowController) AddBytesRead(n protocol.ByteCount) (hasWindow
 	defer c.mutex.Unlock()
 
 	c.addBytesRead(n)
-	return c.hasWindowUpdate()
+	return c.hasWindowUpdate() || c.unreadWindowUpdate()
+}
+
+// nekoMinWindowUpdate: no MAX_DATA for less, so a window nearly full of unread data does not send one a packet
+const nekoMinWindowUpdate = 16 << 10
+
+// unreadWindowUpdate (neko): with much of the window unread, the streams that are read use the rest up before a quarter
+// of the whole is consumed, hasWindowUpdate's measure, and the connection stops. So an update is also due when the
+// peer has used half of what the unread data leaves. Needs to be called with locked mutex
+func (c *connectionFlowController) unreadWindowUpdate() bool {
+	if !c.growForUnread || c.bytesRead+c.receiveWindowSize < c.receiveWindow+nekoMinWindowUpdate {
+		return false
+	}
+	usable := c.receiveWindowSize - (c.highestReceived - c.bytesRead)
+	return c.receiveWindow-c.highestReceived <= usable/2
 }
 
 // TryAddBytesSent adds n bytes if sufficient connection-level send credit is available.
@@ -151,6 +165,10 @@ func (c *connectionFlowController) GetWindowUpdate(now monotime.Time) protocol.B
 
 	oldWindowSize := c.receiveWindowSize
 	offset := c.getWindowUpdate(now)
+	if offset == 0 && c.unreadWindowUpdate() {
+		c.receiveWindow = c.bytesRead + c.receiveWindowSize
+		offset = c.receiveWindow
+	}
 	if c.logger.Debug() && oldWindowSize < c.receiveWindowSize {
 		c.logger.Debugf("Increasing receive flow control window for the connection to %d kB", c.receiveWindowSize/(1<<10))
 	}

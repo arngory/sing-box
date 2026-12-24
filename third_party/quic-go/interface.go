@@ -144,7 +144,8 @@ type Config struct {
 	MaxConnectionReceiveWindow uint64
 	// GrowConnectionWindowForUnread (neko): the connection's window also grows, up to MaxConnectionReceiveWindow, when
 	// more than half of it is data the application has not read. Without it a few streams left unread take the whole
-	// window, and every other stream of the connection stops.
+	// window, and every other stream of the connection stops. At the maximum an update comes as soon as the peer has
+	// used half of what the unread data leaves.
 	GrowConnectionWindowForUnread bool
 	// AllowConnectionWindowIncrease is called every time the connection flow controller attempts
 	// to increase the connection flow control window.

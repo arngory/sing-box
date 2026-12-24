@@ -51,3 +51,43 @@ func TestNekoConnectionWindowGrowsForUnread(t *testing.T) {
 		}
 	}
 }
+
+// neko: at its maximum the window still moves for a stream that is read, whatever part of it is unread, by updates
+// that are few
+func TestNekoConnectionWindowMovesBesideUnread(t *testing.T) {
+	const maximum, packet = 64 << 20, 1200
+	for _, unread := range []protocol.ByteCount{0, 30 << 20, 48 << 20, 60 << 20, 63 << 20} {
+		c := newConnectionFlowController(15<<20, maximum, nil, utils.NewRTTStats(), utils.DefaultLogger)
+		c.growForUnread = true
+		now, peer, updates := monotime.Now(), protocol.ByteCount(15<<20), 0
+		receive := func() {
+			t.Helper()
+			if c.highestReceived+packet > peer {
+				t.Fatalf("%d MB unread: the peer is stopped at %d", unread>>20, c.highestReceived)
+			}
+			if err := c.IncrementHighestReceived(packet, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		update := func() {
+			if offset := c.GetWindowUpdate(now); offset > 0 {
+				peer = offset
+				updates++
+			}
+		}
+		for c.highestReceived < unread {
+			receive()
+			update()
+		}
+		updates = 0
+		const read = 100 << 20
+		for n := 0; n < read; n += packet {
+			receive()
+			c.AddBytesRead(packet)
+			update()
+		}
+		if most := 2 + 2*read/(maximum-int(unread)); updates > 2*most {
+			t.Fatalf("%d MB unread: %d updates, want about %d", unread>>20, updates, most)
+		}
+	}
+}

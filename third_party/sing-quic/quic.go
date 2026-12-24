@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"net"
 	"net/http"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -51,18 +52,22 @@ type EarlyListener interface {
 	Addr() net.Addr
 }
 
-// maxUnreadConnReceiveWindow (neko): how far a client's connection window grows for data the apps leave unread: seven
-// streams of 8 MB and a window for the one that is read
-const maxUnreadConnReceiveWindow = 64 << 20
+// maxUnreadConnReceiveWindow (neko): how far a client's connection window grows for data the apps leave unread, which
+// the process holds in memory: ten paused streams of 6 MB (Chrome's first window), on a phone five
+func maxUnreadConnReceiveWindow() uint64 {
+	if runtime.GOOS == "android" {
+		return 32 << 20
+	}
+	return 64 << 20
+}
 
 // GrowForUnread (neko), after ApplyQUICOptions: paused downloads do not stop the others of their connection. The
 // windows the handshake announces stay (Chrome's, under ChromeParrot), the connection's grows once its unread data
-// takes half of it. A connection window of the profile's own is kept as it is.
+// takes half of it. A connection window of the profile's own is the most it grows to.
 func GrowForUnread(quicConfig *quic.Config, options QUICOptions) {
-	if options.ConnectionReceiveWindow != 0 {
-		return
+	if options.ConnectionReceiveWindow == 0 {
+		quicConfig.MaxConnectionReceiveWindow = maxUnreadConnReceiveWindow()
 	}
-	quicConfig.MaxConnectionReceiveWindow = maxUnreadConnReceiveWindow
 	quicConfig.GrowConnectionWindowForUnread = true
 }
 
