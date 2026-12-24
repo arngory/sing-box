@@ -76,6 +76,11 @@ const (
 	cdnSessions = 32
 	// the requests with a piece at once: the node takes 128 of a user, on all of its devices (§6)
 	cdnPosts = 60
+	// of them, at most as many with much in them: the first piece of a new flow and a few bytes do not wait for the
+	// uploads of others
+	cdnLargePosts = 44
+	// and of these, as many on their way into the network at once: each small one waits for a frame of all of them
+	cdnLargeSending = 8
 	// how long a connection takes new sessions, from and to, as Xray's client has it
 	cdnAgeMin, cdnAgeMax = 30 * time.Minute, 50 * time.Minute
 	// a question to the connection is less on the wire
@@ -93,8 +98,8 @@ type cdnPool struct {
 	// TCP and TLS to the edge: the connection, and the socket under it, whose reads note the time in heard. The tests go
 	// without TLS
 	connect func(ctx context.Context, heard *atomic.Int64) (conn, raw net.Conn, err error)
-	// taken for each request with a piece
-	posts chan struct{}
+	// taken for each request with a piece; for one with much in it; and for such a one until it has left
+	posts, large, sending chan struct{}
 
 	access  sync.Mutex
 	links   []*cdnLink
@@ -135,7 +140,8 @@ func newCDNPool(client *Client, tlsConfig tls.Config, logger log.ContextLogger) 
 		},
 		// no pings of its own: the frames say that a connection lives, and each ping wakes a phone (cdnLink.check asks)
 		transport: &http2.Transport{DisableCompression: true},
-		posts:     make(chan struct{}, cdnPosts),
+		posts:     make(chan struct{}, cdnPosts), large: make(chan struct{}, cdnLargePosts),
+		sending: make(chan struct{}, cdnLargeSending),
 	}, nil
 }
 
@@ -165,17 +171,13 @@ func (p *cdnPool) acquire(ctx context.Context) (*cdnLink, error) {
 		p.access.Lock()
 		if link := p.takeLocked(); link != nil {
 			p.access.Unlock()
-			if link.silent() < p.times.quiet || link.answers(ctx, p.times.silence) {
+			if link.awake(ctx) {
 				return link, nil
 			}
 			link.release()
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			// a phone's radio may take longer to wake: its sessions stay while check asks again, with more patience
-			p.debug("cdn: a connection quiet for ", link.silent().Round(time.Second), " does not answer")
-			link.doubted.Store(true)
-			go link.check()
 			continue
 		}
 		if time.Now().Before(p.failedUntil) {
@@ -389,7 +391,9 @@ func (p *cdnPool) try(ctx context.Context, heard *atomic.Int64) cdnTried {
 		expires: time.Now().Add(cdnAgeMin + time.Duration(randIntn(int((cdnAgeMax-cdnAgeMin)/time.Second)))*time.Second),
 	}
 	link.conn = &cdnSocket{Conn: conn, link: link}
-	link.tcp, _ = common.Cast[*net.TCPConn](raw)
+	if link.tcp, _ = common.Cast[*net.TCPConn](raw); link.tcp != nil {
+		tcpsent.Prompt(link.tcp)
+	}
 	if link.h2, err = p.transport.NewClientConn(link.conn); err != nil {
 		conn.Close()
 		return cdnTried{err: err, opened: true}
@@ -466,10 +470,24 @@ func (l *cdnLink) over() bool {
 }
 
 // able: a request can go on it now. Not where the edge said goodbye (GOAWAY), which lets the old ones end.
-func (l *cdnLink) able() bool { return !l.over() && l.h2.CanTakeNewRequest() }
+func (l *cdnLink) able() bool { return !l.gone() && l.h2.CanTakeNewRequest() }
 
 // takes: a new session can, for all that is known.
-func (l *cdnLink) takes() bool { return !l.doubted.Load() && !l.suspect() && l.able() }
+func (l *cdnLink) takes() bool { return !l.over() && !l.doubted.Load() && !l.suspect() && l.able() }
+
+// awake asks a connection that has been quiet for a while. One that does not answer soon gets nothing new; a phone's
+// radio may take longer to wake, so its sessions stay while check asks again, with more patience.
+func (l *cdnLink) awake(ctx context.Context) bool {
+	if l.silent() < l.pool.times.quiet || l.answers(ctx, l.pool.times.silence) {
+		return true
+	}
+	if ctx.Err() == nil {
+		l.pool.debug("cdn: a connection quiet for ", l.silent().Round(time.Second), " does not answer")
+		l.doubted.Store(true)
+		go l.check()
+	}
+	return false
+}
 
 // gone: its sessions are over
 func (l *cdnLink) gone() bool {

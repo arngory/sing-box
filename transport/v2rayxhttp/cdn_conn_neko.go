@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/sagernet/sing-box/common/tcpsent"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -26,9 +25,14 @@ const (
 	cdnSessionPosts = 4
 	// written and not answered for yet: what the node holds of a session (§6)
 	cdnAhead = 2 << 20
-	// a piece, at most; from cdnFull on it does not wait for the interval between two
-	cdnPiece = 512 << 10
-	cdnFull  = 128 << 10
+	// a piece: the first ones, and between which it goes by how long they take. The node gives a piece 30 s to come (§6),
+	// and all of them share the link
+	cdnPieceFirst, cdnPieceLeast, cdnPieceMost = 64 << 10, 32 << 10, 512 << 10
+	cdnPieceQuick, cdnPieceSlow                = 2 * time.Second, 5 * time.Second
+	// from that much on a piece does not wait for the interval between two
+	cdnFull = 128 << 10
+	// a piece that takes no place of the large ones
+	cdnSmall = 16 << 10
 	// §4.1: the length that ends a stream
 	cdnEnd = 0xffff
 )
@@ -65,6 +69,7 @@ type cdnConn struct {
 	queue   []byte
 	flying  int // bytes of the pieces without an answer
 	posts   int
+	size    int // of the next full piece
 	number  uint64
 	last    time.Time // when a piece last left
 	answer  time.Time // when one was last answered
@@ -85,7 +90,7 @@ func (p *cdnPool) dial(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn := &cdnConn{pool: p, down: link, up: link, id: p.client.newSessionID(), ready: make(chan struct{}), changed: make(chan struct{})}
+	conn := &cdnConn{pool: p, down: link, up: link, id: p.client.newSessionID(), size: cdnPieceFirst, ready: make(chan struct{}), changed: make(chan struct{})}
 	conn.ctx, conn.cancel = context.WithCancel(p.client.transportContext())
 	conn.read = newReadDeadline(func() {
 		conn.local.Store(true)
@@ -166,20 +171,19 @@ func (c *cdnConn) upLink() (*cdnLink, error) {
 	if err := c.ctx.Err(); err != nil {
 		return nil, err
 	}
-	old := c.up
-	if old.able() {
+	c.access.Lock()
+	old, down := c.up, c.down
+	c.access.Unlock()
+	// the frames of the download say that its connection lives; one with pieces alone is asked after a while
+	if old.able() && (old == down || old.awake(c.ctx)) {
 		return old, nil
 	}
 	next, err := c.pool.acquire(c.ctx)
 	if err != nil {
-		if old.gone() {
-			return nil, err
-		}
-		return old, nil
+		return nil, err
 	}
 	c.access.Lock()
 	c.up = next
-	down := c.down
 	c.access.Unlock()
 	if old != down {
 		old.release()
@@ -352,12 +356,16 @@ func (c *cdnConn) Write(b []byte) (int, error) {
 // sendLocked sends what is queued: at once where the last piece left an interval ago or a full one waits, else when the
 // interval is over. So small writes become few requests.
 func (c *cdnConn) sendLocked() {
-	most := cdnPiece
+	most, posts := c.size, cdnSessionPosts
 	if limit := c.pool.client.meta.scMaxEachPostBytes.rand(); limit > 0 {
 		most = min(most, limit)
 	}
-	for len(c.queue) > 0 && c.posts < cdnSessionPosts && c.upErr == nil {
-		if len(c.queue) < cdnFull {
+	if c.closed {
+		// nobody waits for it: the flows that live go first
+		posts = 1
+	}
+	for len(c.queue) > 0 && c.posts < posts && c.upErr == nil {
+		if len(c.queue) < min(most, cdnFull) {
 			interval := time.Duration(c.pool.client.meta.scMinPostsIntervalMs.rand()) * time.Millisecond
 			if wait := interval - time.Since(c.last); wait > 0 {
 				if c.later == nil {
@@ -403,21 +411,14 @@ func (c *cdnConn) post(number uint64, piece []byte) {
 // send delivers a piece. The node takes one with a number it has as it took the first (§4), so one that broke off, or
 // whose answer did, is sent again.
 func (c *cdnConn) send(number uint64, piece []byte) error {
-	select {
-	case c.pool.posts <- struct{}{}:
-		defer func() { <-c.pool.posts }()
-	case <-c.ctx.Done():
-		return c.ctx.Err()
-	}
 	tries := 0
-	var busy time.Time
+	var busy time.Time // since when it is not the piece's fault
 	for wait := c.pool.times.postAgain; ; wait = min(2*wait, 5*time.Second) {
 		link, err := c.upLink()
-		if err != nil {
-			return err
+		code := cdnUnsent
+		if err == nil {
+			code, err = c.sendOnce(link, number, piece)
 		}
-		var code int
-		code, err = c.sendOnce(link, number, piece)
 		switch {
 		case code == http.StatusOK:
 			return nil
@@ -429,15 +430,23 @@ func (c *cdnConn) send(number uint64, piece []byte) error {
 			c.signalLocked()
 			c.access.Unlock()
 			return nil
-		case code == http.StatusServiceUnavailable:
-			// too many pieces of the user at the node, or its destination took nothing for 90 s
+		case code == http.StatusServiceUnavailable, code == cdnUnsent:
+			// too many pieces of the user at the node, or its destination took nothing for 90 s; or no connection took
+			// the piece, while the download may still come on the old one
+			if c.ctx.Err() != nil {
+				return err
+			}
+			if link != nil && code == cdnUnsent && !link.able() && busy.IsZero() {
+				busy = time.Now()
+				continue // another connection, now
+			}
 			if busy.IsZero() {
 				busy = time.Now()
 			}
 			if time.Since(busy) >= c.pool.times.postBusy {
 				return err
 			}
-		case code == 0, code == http.StatusBadRequest, code == http.StatusBadGateway, code >= 520 && code <= 527:
+		case code == cdnBroken, code == http.StatusBadRequest, code == http.StatusBadGateway, code >= 520 && code <= 527:
 			// it broke off on the way to the node, or its answer did
 			if tries++; tries == cdnPostTries || c.ctx.Err() != nil {
 				return err
@@ -458,33 +467,77 @@ func (c *cdnConn) send(number uint64, piece []byte) error {
 	}
 }
 
+// Where there is no answer: the connection took nothing of the piece; the way broke off; the time ran out.
+const cdnUnsent, cdnBroken, cdnSilent = -1, -2, -3
+
 // cdnBody is a piece as a connection takes it.
 type cdnBody struct {
 	byteReader
 	moved *atomic.Int64
+	taken atomic.Bool
+	left  func() // all of it is
 }
 
 func (b *cdnBody) Read(p []byte) (int, error) {
 	n, err := b.byteReader.Read(p)
+	b.taken.Store(true)
 	b.moved.Add(int64(n))
+	if b.off == len(b.data) {
+		b.left()
+	}
 	return n, err
 }
 
-// sendOnce is the node's answer or the CDN's, 0 where the way broke off, -1 for none in time; an error with any but 200.
+// sendOnce is the node's answer or the CDN's, or why there is none; an error with any but 200.
 func (c *cdnConn) sendOnce(link *cdnLink, number uint64, piece []byte) (code int, err error) {
+	take := func(place chan struct{}) (back func(), taken bool) {
+		select {
+		case place <- struct{}{}:
+			return sync.OnceFunc(func() { <-place }), true
+		case <-c.ctx.Done():
+			return nil, false
+		}
+	}
+	left := func() {}
+	if number != 0 && len(piece) > cdnSmall {
+		large, taken := take(c.pool.large)
+		if !taken {
+			return cdnSilent, c.ctx.Err()
+		}
+		defer large()
+		if left, taken = take(c.pool.sending); !taken {
+			return cdnSilent, c.ctx.Err()
+		}
+		defer left()
+		// one that the node does not read, for its destination takes nothing, does not hold up the others
+		defer time.AfterFunc(cdnPieceSlow, left).Stop()
+	}
+	post, taken := take(c.pool.posts)
+	if !taken {
+		return cdnSilent, c.ctx.Err()
+	}
+	defer post()
+	started := time.Now()
+	defer func() { c.pace(len(piece), code, time.Since(started)) }()
 	ctx, cancel := context.WithTimeout(c.ctx, c.pool.times.postWait)
 	defer cancel()
 	request, err := c.pool.client.newRequest(ctx, http.MethodPost, c.id, strconv.FormatUint(number, 10), nil)
 	if err != nil {
-		return 0, err
+		return cdnSilent, err
 	}
-	request.Body = readCloser{&cdnBody{byteReader{data: piece}, &c.moved}}
+	body := &cdnBody{byteReader: byteReader{data: piece}, moved: &c.moved, left: left}
+	request.Body = readCloser{body}
 	request.ContentLength = int64(len(piece))
 	request.Header.Set("Content-Type", "application/octet-stream")
 	response, err := link.roundTrip(request)
 	if err != nil {
-		if ctx.Err() != nil {
-			code = -1 // not on this connection, and not on another: it is the node that says nothing
+		switch {
+		case ctx.Err() != nil:
+			code = cdnSilent // not on this connection, and not on another: it is the node that says nothing
+		case body.taken.Load():
+			code = cdnBroken
+		default:
+			code = cdnUnsent
 		}
 		return code, E.Cause(hideTransportError(err), "upload")
 	}
@@ -493,6 +546,18 @@ func (c *cdnConn) sendOnce(link *cdnLink, number uint64, piece []byte) (code int
 		err = E.New("v2ray-xhttp: unexpected answer to the upload: ", response.Status)
 	}
 	return response.StatusCode, err
+}
+
+// pace sets the size of the next pieces by how long one of n bytes took.
+func (c *cdnConn) pace(n, code int, took time.Duration) {
+	c.access.Lock()
+	defer c.access.Unlock()
+	switch {
+	case took > cdnPieceSlow:
+		c.size = max(c.size/2, cdnPieceLeast)
+	case code == http.StatusOK && n >= c.size && took < cdnPieceQuick:
+		c.size = min(2*c.size, cdnPieceMost)
+	}
 }
 
 // Close lets what was written go out first: a node that sees the download end drops the pieces it holds. So a Read that
@@ -511,23 +576,10 @@ func (c *cdnConn) Close() error {
 	return nil
 }
 
-// progress changes when something of the upload moves.
-func (c *cdnConn) progress() int64 {
-	c.access.Lock()
-	up := c.up
-	c.access.Unlock()
-	moved := c.moved.Load()
-	if up.tcp != nil {
-		acked, _ := tcpsent.Of(up.tcp)
-		moved += int64(acked)
-	}
-	return moved
-}
-
 func (c *cdnConn) finish() {
 	timer := time.NewTimer(c.pool.times.linger)
 	defer timer.Stop()
-	closed, moved := time.Now(), c.progress()
+	closed, moved := time.Now(), c.moved.Load()
 	for waits := true; waits; {
 		c.access.Lock()
 		busy := c.upErr == nil && !c.noMore && (len(c.queue) > 0 || c.posts > 0)
@@ -544,7 +596,7 @@ func (c *cdnConn) finish() {
 			case <-c.ctx.Done():
 				waits = false
 			case <-timer.C:
-				now := c.progress()
+				now := c.moved.Load() // of this session alone: another's bytes do not keep it
 				waits = now != moved && time.Since(closed) < c.pool.times.lingerMost
 				moved = now
 				timer.Reset(c.pool.times.linger)

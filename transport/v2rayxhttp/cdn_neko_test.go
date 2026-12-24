@@ -40,6 +40,7 @@ type cdnNode struct {
 type cdnEcho struct {
 	access sync.Mutex
 	next   uint64
+	bytes  int
 	held   map[uint64][]byte
 	came   chan []byte
 	twice  int
@@ -126,6 +127,7 @@ func (c *cdnNode) take(id string, number uint64, body io.Reader) {
 		return
 	}
 	echo.held[number] = data
+	echo.bytes += len(data)
 	for {
 		next, held := echo.held[echo.next]
 		if !held {
@@ -193,7 +195,8 @@ func newCDNClient(t *testing.T, addr string, shorter ...func(*cdnTimes)) *Client
 		xmux: newXmuxManager(xmuxConfig{}, nil),
 	}
 	client.cdn = &cdnPool{
-		client: client, times: cdnDefaultTimes, transport: &http2.Transport{DisableCompression: true}, posts: make(chan struct{}, cdnPosts),
+		client: client, times: cdnDefaultTimes, transport: &http2.Transport{DisableCompression: true}, posts: make(chan struct{}, cdnPosts), large: make(chan struct{}, cdnLargePosts),
+		sending: make(chan struct{}, cdnLargeSending),
 		connect: func(ctx context.Context, _ *atomic.Int64) (net.Conn, net.Conn, error) {
 			conn, dialErr := N.SystemDialer.DialContext(ctx, "tcp", client.serverAddr)
 			return conn, conn, dialErr
@@ -707,7 +710,7 @@ func TestNekoCDNTail(t *testing.T) {
 
 // What was written goes out after Close for longer than linger, as long as it moves; what does not move ends.
 func TestNekoCDNSlowClose(t *testing.T) {
-	shorter := func(times *cdnTimes) { times.linger = 300 * time.Millisecond }
+	shorter := func(times *cdnTimes) { times.linger = 800 * time.Millisecond }
 	node := newCDNNode(t)
 	network := newCDNNetwork(t, node.server.addr, func(dst, src net.Conn, _ int32, down bool) {
 		if !down {
@@ -733,13 +736,13 @@ func TestNekoCDNSlowClose(t *testing.T) {
 	echo := node.session(conn.(*cdnConn).id)
 	for started := time.Now(); ; time.Sleep(20 * time.Millisecond) {
 		echo.access.Lock()
-		pieces := echo.next
+		got, held := echo.bytes, len(echo.held)
 		echo.access.Unlock()
-		if pieces == size/cdnPiece {
+		if got == size && held == 0 {
 			break
 		}
 		if time.Since(started) > 10*time.Second {
-			t.Fatalf("%d pieces after %s", pieces, time.Since(started))
+			t.Fatalf("%d of %d bytes after %s", got, size, time.Since(started))
 		}
 	}
 
@@ -855,5 +858,116 @@ func TestNekoCDNUnused(t *testing.T) {
 		if time.Since(started) > 3*time.Second {
 			t.Fatal("the connection stays")
 		}
+	}
+}
+
+// cdnSlowNet lets through rate bytes a second upwards.
+func cdnSlowNet(t *testing.T, to string, rate int) *cdnNetwork {
+	return newCDNNetwork(t, to, func(dst, src net.Conn, _ int32, down bool) {
+		if down {
+			_, _ = io.Copy(dst, src)
+			return
+		}
+		_ = src.(*net.TCPConn).SetReadBuffer(64 << 10)
+		buffer := make([]byte, 16<<10)
+		for {
+			n, err := src.Read(buffer)
+			if _, writeErr := dst.Write(buffer[:n]); err != nil || writeErr != nil {
+				return
+			}
+			time.Sleep(time.Duration(n) * time.Second / time.Duration(rate))
+		}
+	})
+}
+
+// Uploads whose app has gone do not hold up a new flow.
+func TestNekoCDNClosedUploads(t *testing.T) {
+	node := newCDNNode(t)
+	client := newCDNClient(t, cdnSlowNet(t, node.server.addr, 250<<10).addr)
+	for range 16 {
+		conn := cdnDial(t, client)
+		if _, err := conn.Write(make([]byte, 2<<20)); err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+	}
+	started := time.Now()
+	if err := cdnEchoes(cdnDial(t, client), 100); err != nil || time.Since(started) > 20*time.Second {
+		t.Fatalf("after %s: %v", time.Since(started), err)
+	}
+	t.Log("the new flow: ", time.Since(started))
+}
+
+// The node takes a piece for a limited time: on a slow link the pieces are small enough for it.
+func TestNekoCDNSlowPieces(t *testing.T) {
+	node := newCDNNode(t)
+	node.piece = func(w http.ResponseWriter, r *http.Request, _ int32) bool {
+		started := time.Now()
+		data, _ := io.ReadAll(r.Body)
+		if time.Since(started) > 3*time.Second {
+			w.WriteHeader(http.StatusBadRequest)
+			return true
+		}
+		r.Body = io.NopCloser(bytes.NewReader(data))
+		return false
+	}
+	client := newCDNClient(t, cdnSlowNet(t, node.server.addr, 300<<10).addr)
+	if err := cdnEchoes(cdnDial(t, client), 3<<20); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Neither the age of a connection nor a new network takes the pieces off the one that brings their download.
+func TestNekoCDNOldLink(t *testing.T) {
+	node := newCDNNode(t)
+	client := newCDNClient(t, node.server.addr)
+	conn := cdnDial(t, client)
+	if err := cdnEchoes(conn, 1000); err != nil {
+		t.Fatal(err)
+	}
+	conn.(*cdnConn).down.expires = time.Now().Add(-time.Minute)
+	for range 3 {
+		if err := cdnEchoes(conn, 100<<10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if opened := node.server.opened.Load(); opened != 1 {
+		t.Fatal("connections: ", opened)
+	}
+	if err := cdnEchoes(cdnDial(t, client), 1000); err != nil || node.server.opened.Load() != 2 {
+		t.Fatalf("a new session: %d connections, %v", node.server.opened.Load(), err)
+	}
+}
+
+// After a goodbye with no other connection to be had, the piece waits for one, and the download goes on.
+func TestNekoCDNGoodbyeAlone(t *testing.T) {
+	node := newCDNNode(t)
+	node.piece = func(w http.ResponseWriter, _ *http.Request, n int32) bool {
+		if n == 1 {
+			w.Header().Set("Connection", "close")
+		}
+		return false
+	}
+	client := newCDNClient(t, node.server.addr, func(times *cdnTimes) {
+		times.tryAgain = 50 * time.Millisecond
+		times.closedFor = 100 * time.Millisecond
+	})
+	conn := cdnDial(t, client)
+	if err := cdnEchoes(conn, 10); err != nil {
+		t.Fatal(err)
+	}
+	connect := client.cdn.connect
+	var down atomic.Bool
+	down.Store(true)
+	client.cdn.connect = func(ctx context.Context, heard *atomic.Int64) (net.Conn, net.Conn, error) {
+		if down.Load() {
+			return nil, nil, errors.New("network is unreachable")
+		}
+		return connect(ctx, heard)
+	}
+	time.AfterFunc(2*time.Second, func() { down.Store(false) })
+	time.Sleep(100 * time.Millisecond)
+	if err := cdnEchoes(conn, 1000); err != nil {
+		t.Fatal(err)
 	}
 }
