@@ -52,21 +52,32 @@ type EarlyListener interface {
 	Addr() net.Addr
 }
 
-// maxUnreadConnReceiveWindow (neko): how far a client's connection window grows for data the apps leave unread, which
-// the process holds in memory: ten paused streams of 6 MB (Chrome's first window), on a phone five
-func maxUnreadConnReceiveWindow() uint64 {
-	if runtime.GOOS == "android" {
-		return 32 << 20
-	}
-	return 64 << 20
-}
+// PhoneWindows (neko): the receive windows of a client on a phone, whose VPN process holds what the apps leave unread.
+// A variable for the tests, which run elsewhere.
+var PhoneWindows = runtime.GOOS == "android"
+
+const (
+	// how far a client's connection window grows for unread data: on a phone for five paused streams, elsewhere for
+	// seven of Hysteria2's 8 MB
+	maxUnreadConnReceiveWindow      = 64 << 20
+	maxUnreadConnReceiveWindowPhone = 32 << 20
+	// a stream's window on a phone, Chrome's first one: of 8 MB four streams would take the 32 whole
+	maxStreamReceiveWindowPhone = 6 << 20
+)
 
 // GrowForUnread (neko), after ApplyQUICOptions: paused downloads do not stop the others of their connection. The
-// windows the handshake announces stay (Chrome's, under ChromeParrot), the connection's grows once its unread data
-// takes half of it. A connection window of the profile's own is the most it grows to.
+// windows the handshake announces under ChromeParrot stay Chrome's, the connection's grows once its unread data takes
+// half of it. The windows of the profile's own stay: its connection window is the most that one grows to.
 func GrowForUnread(quicConfig *quic.Config, options QUICOptions) {
 	if options.ConnectionReceiveWindow == 0 {
-		quicConfig.MaxConnectionReceiveWindow = maxUnreadConnReceiveWindow()
+		quicConfig.MaxConnectionReceiveWindow = maxUnreadConnReceiveWindow
+		if PhoneWindows {
+			quicConfig.MaxConnectionReceiveWindow = maxUnreadConnReceiveWindowPhone
+		}
+	}
+	if PhoneWindows && options.StreamReceiveWindow == 0 {
+		quicConfig.InitialStreamReceiveWindow = min(quicConfig.InitialStreamReceiveWindow, maxStreamReceiveWindowPhone)
+		quicConfig.MaxStreamReceiveWindow = min(quicConfig.MaxStreamReceiveWindow, maxStreamReceiveWindowPhone)
 	}
 	quicConfig.GrowConnectionWindowForUnread = true
 }

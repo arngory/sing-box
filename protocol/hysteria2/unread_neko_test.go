@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	qtls "github.com/sagernet/sing-quic"
 )
 
 // neko: downloads an app has paused (a video player with its buffer full) do not stop the others of the connection.
@@ -39,13 +41,21 @@ func TestNekoUnreadStreamsLeaveOthers(t *testing.T) {
 		}
 	}()
 	certificate, key := nekoSelfSigned(t)
+	defer func(phone bool) { qtls.PhoneWindows = phone }(qtls.PhoneWindows)
+	for _, phone := range []bool{false, true} {
+		qtls.PhoneWindows = phone
+		nekoUnreadStreams(t, map[bool]string{false: "", true: "phone "}[phone], target.Addr().(*net.TCPAddr), &sent, certificate, key)
+	}
+}
+
+func nekoUnreadStreams(t *testing.T, where string, target *net.TCPAddr, sent *atomic.Int64, certificate, key string) {
 	for _, protocol := range []struct{ name, user, client string }{
 		{"hysteria2", `"password":"neko"`, `"password":"neko"`},
 		{"hysteria2 without the parrot", `"password":"neko"`, `"password":"neko","disable_chrome_parrot":true`},
 		{"hysteria2 with a window of its own", `"password":"neko"`, `"password":"neko","connection_receive_window":"64MB"`},
 		{"tuic", `"uuid":"00000000-0000-4000-8000-000000000001"`, `"uuid":"00000000-0000-4000-8000-000000000001"`},
 	} {
-		t.Run(protocol.name, func(t *testing.T) {
+		t.Run(where+protocol.name, func(t *testing.T) {
 			kind := "hysteria2"
 			if protocol.name == "tuic" {
 				kind = "tuic"
@@ -61,7 +71,7 @@ func TestNekoUnreadStreamsLeaveOthers(t *testing.T) {
 					"tls":{"enabled":true,"server_name":"localhost","insecure":true,"alpn":["h3"]}}]}`,
 				socksPort, kind, serverPort, protocol.client))
 			for range 5 {
-				paused := nekoSocksConnect(t, socksPort, target.Addr().(*net.TCPAddr))
+				paused := nekoSocksConnect(t, socksPort, target)
 				defer paused.Close()
 				paused.SetReadDeadline(time.Now().Add(10 * time.Second))
 				if _, err := io.ReadFull(paused, make([]byte, 1000)); err != nil {
@@ -76,7 +86,7 @@ func TestNekoUnreadStreamsLeaveOthers(t *testing.T) {
 				last = sent.Load()
 				time.Sleep(time.Second)
 			}
-			conn := nekoSocksConnect(t, socksPort, target.Addr().(*net.TCPAddr))
+			conn := nekoSocksConnect(t, socksPort, target)
 			defer conn.Close()
 			conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 			if n, err := io.CopyN(io.Discard, conn, 30<<20); err != nil {
