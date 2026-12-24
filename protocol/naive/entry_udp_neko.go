@@ -221,7 +221,7 @@ func (u *entryUDP) openSocket(ctx context.Context, set string) (net.PacketConn, 
 	u.hold()
 	answerCtx, cancel := context.WithTimeout(ctx, entryUDPAnswer)
 	defer cancel()
-	conn, err := openDatagram(answerCtx, client, u.client.url, headers)
+	conn, err := client.openDatagram(answerCtx, u.client.url, headers)
 	if err != nil {
 		u.release()
 		return nil, err

@@ -440,7 +440,7 @@ type datagramClient struct {
 	extraHeaders map[string]string
 
 	access sync.Mutex
-	client *cronet.NaiveClient
+	client *closingClient
 	// the outbound has closed: no engine is started again
 	closed bool
 	// the library cannot do datagrams at all (an old libcronet): never again
@@ -514,7 +514,7 @@ func (d *datagramClient) usable() bool {
 	return false
 }
 
-func (d *datagramClient) start() (*cronet.NaiveClient, error) {
+func (d *datagramClient) start() (*closingClient, error) {
 	d.access.Lock()
 	defer d.access.Unlock()
 	if d.closed {
@@ -538,8 +538,8 @@ func (d *datagramClient) start() (*cronet.NaiveClient, error) {
 		}
 		return nil, E.Cause(err, "start the QUIC engine for UDP")
 	}
-	d.client = client
-	return client, nil
+	d.client = &closingClient{NaiveClient: client}
+	return d.client, nil
 }
 
 // refuse sends new sockets back over UoT, saying why once; a request of an earlier network (generation) does not
@@ -571,7 +571,7 @@ func (d *datagramClient) listenPacket(ctx context.Context) (net.PacketConn, erro
 	if err != nil {
 		return nil, err
 	}
-	conn, err := openDatagram(ctx, client, d.url, d.headers())
+	conn, err := client.openDatagram(ctx, d.url, d.headers())
 	if err != nil {
 		return nil, err
 	}

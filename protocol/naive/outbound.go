@@ -56,7 +56,7 @@ type Outbound struct {
 	outbound.Adapter
 	ctx          context.Context
 	logger       logger.ContextLogger
-	client       *cronet.NaiveClient
+	client       *closingClient
 	uotClient    *uot.Client
 	streamAccess sync.Mutex
 	streams      int
@@ -356,6 +356,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
+	closing := &closingClient{NaiveClient: client}
 	uotOptions := common.PtrValueOrDefault(options.UDPOverTCP)
 
 	var networks []string
@@ -375,7 +376,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeNaive, tag, networks, options.DialerOptions),
 		ctx:       ctx,
 		logger:    logger,
-		client:    client,
+		client:    closing,
 		awaitDial: options.AwaitDial,
 		attest:    attest,
 		entry:     isEntry,
@@ -413,7 +414,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	if options.ICMP {
 		naiveOutbound.icmp = nikoicmp.NewPort(ctx, logger, func(ctx context.Context) (net.Conn, error) {
-			return client.DialEarly(ctx, M.Socksaddr{Fqdn: nikoicmp.Name})
+			return closing.DialEarly(ctx, M.Socksaddr{Fqdn: nikoicmp.Name})
 		})
 	}
 	return naiveOutbound, nil
@@ -766,7 +767,7 @@ func (h *Outbound) stopLinger() error {
 }
 
 func (h *Outbound) Client() *cronet.NaiveClient {
-	return h.client
+	return h.client.NaiveClient
 }
 
 type naiveDialer Outbound
