@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/cronet-go"
@@ -63,6 +64,8 @@ type Outbound struct {
 	// neko: the reference manager has said whether the outbound keeps its idle connections (it says so only once the
 	// box has started): until then the attest timer counts the outbound as idle
 	keepKnown bool
+	// neko: when something of a flow last came from a relay's entry (EntryHeard), Unix ns
+	heard atomic.Int64
 	// neko: icmp-v1, nil without the icmp option
 	icmp *nikoicmp.Port
 	// neko: a TCP dial waits for the proxy's answer (the await_dial option)
@@ -639,6 +642,9 @@ func (h *Outbound) dialStream(ctx context.Context, destination M.Socksaddr, head
 	// older library) has none, as before
 	if lingering, canLinger := upstreamOf[interface{ SetHalfCloseLinger(time.Duration) }](conn); canLinger {
 		lingering.SetHalfCloseLinger(halfCloseLinger)
+	}
+	if h.attest != nil && h.attest.exact && !keepSession {
+		conn = &heardConn{NaiveConn: conn, heard: &h.heard}
 	}
 	return &streamConn{NaiveConn: conn, onClose: func() { h.releaseStream(keepSession) }}, nil
 }

@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/cronet-go"
@@ -218,8 +219,6 @@ type attester struct {
 	// generation goes up with forget: a proof that began before it says nothing of the connections after
 	generation uint64
 	flight     *attestFlight
-	// heard: when the server last answered a proof stream or a flow with a tag
-	heard time.Time
 	// started: when the last proof began, so that refusals of flows do not start one proof each; failed: when the
 	// last one failed. deferred: a proof is set for the end of the gap
 	started  time.Time
@@ -241,8 +240,10 @@ type attestFlight struct {
 	generation uint64
 	// answered: the server has given its nonce, so its connection is alive
 	answered chan struct{}
-	done     chan struct{}
-	err      error
+	// unasked: the server was not asked, the app has not come back from the last signature
+	unasked bool
+	done    chan struct{}
+	err     error
 }
 
 func newAttester(ctx context.Context, logger logger.ContextLogger, outbound string, options *option.NaiveAttestOptions, binding [sha256.Size]byte, exact bool, app adapter.NikoAttest) (*attester, error) {
@@ -459,6 +460,7 @@ func (a *attester) fly(flight *attestFlight) {
 	a.signing = true
 	a.access.Unlock()
 	if signing {
+		flight.unasked = true
 		result <- E.New("attest: the last proof's signature has not come back")
 	} else {
 		go func() {
@@ -490,42 +492,28 @@ func (a *attester) fly(flight *attestFlight) {
 	close(flight.done)
 }
 
-// answers notes that the server has answered; flight: the proof it answered, nil for a flow
-func (a *attester) answers(flight *attestFlight) {
-	a.access.Lock()
-	defer a.access.Unlock()
-	a.heard = time.Now()
-	if flight != nil {
-		select {
-		case <-flight.answered:
-		default:
-			close(flight.answered)
-		}
-	}
-}
-
-// alive asks the server for a proof's nonce unless it has answered since: nil once it does (adapter.EntryOutbound)
-func (a *attester) alive(ctx context.Context, since time.Time) error {
-	heard := func() bool {
-		a.access.Lock()
-		defer a.access.Unlock()
-		return a.heard.After(since)
-	}
-	if heard() {
-		return nil
-	}
+// alive asks the server for a proof's nonce, or waits for the one asked for: nil once anything comes
+// (adapter.EntryOutbound). A phone that has not come back from its last signature cannot ask, which says nothing of the
+// server.
+func (a *attester) alive(ctx context.Context, heard func(since time.Time) bool) error {
+	since := time.Now()
 	flight, _ := a.join()
+	var err error
 	select {
 	case <-flight.answered:
 		return nil
 	case <-flight.done:
-		if flight.err == nil || heard() {
+		if flight.unasked {
 			return nil
 		}
-		return flight.err
+		err = flight.err
 	case <-ctx.Done():
-		return ctx.Err()
+		err = ctx.Err()
 	}
+	if heard(since) {
+		return nil
+	}
+	return err
 }
 
 // proveOnce opens a proof stream and proves the phone in it. refused: the key the server has just not known, which is
@@ -547,7 +535,9 @@ func (a *attester) proveOnce(ctx context.Context, flight *attestFlight, refused 
 	if err != nil {
 		return nil, E.Cause(err, "attest: no answer to the proof stream")
 	}
-	a.answers(flight)
+	if refused == nil {
+		close(flight.answered)
+	}
 	if status := headers[":status"]; status != "200" {
 		return nil, &refusedError{E.New("attest: the node answered ", status, " to the proof stream")}
 	}
@@ -578,7 +568,7 @@ func (a *attester) proveOnce(ctx context.Context, flight *attestFlight, refused 
 		return nil, E.Cause(err, "attest: read the status")
 	}
 	if status[0] != 0x00 {
-		if status[0] == 0x01 || status[0] == 0x03 {
+		if status[0] == 0x03 || status[0] == 0x01 && refused == nil {
 			// the key is unknown to the exit, or its verdict no longer fits: the app registers again (§4.2)
 			a.app.AttestRegister(a.nodeIDHex)
 		}
@@ -619,13 +609,39 @@ func (h *Outbound) EntryProven() bool {
 	return h.attest == nil || h.attest.attested()
 }
 
+func (h *Outbound) EntryHeard(since time.Time) bool {
+	return time.Unix(0, h.heard.Load()).After(since)
+}
+
 // EntryAlive: without app-attest nothing is asked, a flow's own wait says it
-func (h *Outbound) EntryAlive(ctx context.Context, since time.Time) error {
+func (h *Outbound) EntryAlive(ctx context.Context) error {
 	if h.attest == nil {
 		return nil
 	}
-	return h.attest.alive(ctx, since)
+	return h.attest.alive(ctx, h.EntryHeard)
 }
+
+// heardConn notes when the server's bytes come, for EntryHeard: a download that fills a slow link holds the answers of
+// the connection's other streams back, and is no dead connection.
+type heardConn struct {
+	cronet.NaiveConn
+	heard *atomic.Int64
+}
+
+func (c *heardConn) Read(p []byte) (int, error) {
+	n, err := c.NaiveConn.Read(p)
+	if n > 0 {
+		c.heard.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+func (c *heardConn) Upstream() any { return c.NaiveConn }
+
+// ReaderReplaceable: no copy reads past it
+func (c *heardConn) ReaderReplaceable() bool { return false }
+
+func (c *heardConn) WriterReplaceable() bool { return true }
 
 func (h *Outbound) EntryReset() {
 	h.closeAllConnections()
@@ -654,8 +670,8 @@ func (h *Outbound) dialTagged(ctx context.Context, destination M.Socksaddr, set 
 		}
 		checked := &statusConn{Conn: conn, ctx: ctx, logger: h.logger, headers: stream.WaitForHeadersContext, ack: h.awaitDial, mustAnswer: true}
 		err = checked.await(ctx)
-		if err == nil || checked.checked.Load() {
-			h.attest.answers(nil)
+		if checked.checked.Load() {
+			h.heard.Store(time.Now().UnixNano())
 		}
 		if err == nil {
 			return checked, nil

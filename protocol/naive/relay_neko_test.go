@@ -295,46 +295,26 @@ func relayEchoes(t *testing.T, conn net.Conn) {
 // few seconds, and the next at once. Nothing goes over to the node.
 func TestNekoRelayDeadConnection(t *testing.T) {
 	node, app, leaf := relayEntry(t)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
 	var dead atomic.Bool
-	go func() {
-		for first := true; ; first = false {
-			conn, acceptErr := listener.Accept()
-			if acceptErr != nil {
+	port := relayLink(t, node, func(to, from net.Conn, number int, down bool) {
+		defer to.Close()
+		buffer := make([]byte, 32<<10)
+		for {
+			n, err := from.Read(buffer)
+			if n > 0 && !(number == 1 && dead.Load()) {
+				_, _ = to.Write(buffer[:n])
+			}
+			if err != nil {
 				return
 			}
-			server, dialErr := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(node.port))))
-			if dialErr != nil {
-				conn.Close()
-				return
-			}
-			pipe := func(to, from net.Conn, dies bool) {
-				defer to.Close()
-				buffer := make([]byte, 32<<10)
-				for {
-					n, readErr := from.Read(buffer)
-					if n > 0 && !(dies && dead.Load()) {
-						_, _ = to.Write(buffer[:n])
-					}
-					if readErr != nil {
-						return
-					}
-				}
-			}
-			go pipe(server, conn, first)
-			go pipe(conn, server, first)
 		}
-	}()
-	outbound := relayClient(t, uint16(listener.Addr().(*net.TCPAddr).Port), leaf, app, "")
+	})
+	outbound := relayClient(t, port, leaf, app, "")
 	relayEchoes(t, relayHeld(t, outbound))
 	dead.Store(true)
 	for i, limit := range []time.Duration{9 * time.Second, time.Second} {
 		started := time.Now()
-		if err = attestEcho(t, outbound, "bank-inside"); err != nil || time.Since(started) > limit {
+		if err := attestEcho(t, outbound, "bank-inside"); err != nil || time.Since(started) > limit {
 			t.Fatalf("flow %d after %s: %v", i, time.Since(started), err)
 		}
 	}
@@ -451,5 +431,137 @@ func TestNekoRelayPreviousKey(t *testing.T) {
 	}
 	if node.proofs.Load() != 1 {
 		t.Fatal("the same key was sent again: ", node.proofs.Load())
+	}
+}
+
+// relayLink listens before the entry and hands each connection's bytes on through pipe, which hears its number
+func relayLink(t *testing.T, node *attestNode, pipe func(to, from net.Conn, number int, down bool)) uint16 {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for number := 1; ; number++ {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			server, dialErr := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(node.port))))
+			if dialErr != nil {
+				conn.Close()
+				return
+			}
+			go pipe(server, conn, number, false)
+			go pipe(conn, server, number, true)
+		}
+	}()
+	return uint16(listener.Addr().(*net.TCPAddr).Port)
+}
+
+// A download fills a slow link, and the answer to a new flow waits behind it: the connection lives, and the download
+// goes on.
+func TestNekoRelaySlowLink(t *testing.T) {
+	node, app, leaf := relayEntry(t)
+	var slow atomic.Bool
+	port := relayLink(t, node, func(to, from net.Conn, number int, down bool) {
+		defer to.Close()
+		buffer := make([]byte, 2400)
+		for {
+			n, err := from.Read(buffer)
+			if n > 0 {
+				if down && slow.Load() {
+					time.Sleep(100 * time.Millisecond)
+				}
+				_, _ = to.Write(buffer[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	})
+	const size = 200 << 10
+	source, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	go func() {
+		conn, acceptErr := source.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = conn.Write(make([]byte, size))
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	outbound := relayClient(t, port, leaf, app, "")
+	destination := M.SocksaddrFromNet(source.Addr())
+	download, err := outbound.DialContext(adapter.WithContext(context.Background(), &adapter.InboundContext{Destination: destination, NikoAppSet: "bank-inside"}), "tcp", destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer download.Close()
+	slow.Store(true)
+	second := make(chan error, 1)
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		second <- attestEcho(t, outbound, "bank-inside")
+	}()
+	if n, readErr := io.ReadFull(download, make([]byte, size)); readErr != nil {
+		t.Fatalf("the download was cut at %d of %d: %v", n, size, readErr)
+	}
+	slow.Store(false)
+	if err = <-second; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A signature that hangs says nothing of the entry: a flow waits for its destination's answer, the others go on.
+func TestNekoRelayHungSignature(t *testing.T) {
+	t.Cleanup(naive.NekoSetAttestTimes(time.Minute, 500*time.Millisecond))
+	node, app, leaf := relayEntry(t)
+	var slow atomic.Bool
+	node.answer = func(w http.ResponseWriter, r *http.Request) {
+		if slow.Load() {
+			time.Sleep(4 * time.Second)
+			relayAnswer(504, "", "")(w, r)
+			return
+		}
+		node.relay(w, r)
+	}
+	outbound := relayClient(t, node.port, leaf, app, "node")
+	held := relayHeld(t, outbound)
+	app.hang.Store(true)
+	defer app.hang.Store(false)
+	// the repeated proof is let go, the app's signature still out
+	time.Sleep(16500 * time.Millisecond)
+	slow.Store(true)
+	if err := attestEcho(t, outbound, "bank-inside"); err == nil || !adapter.IsEntryAnswer(err) {
+		t.Fatal("not the destination's answer: ", err)
+	}
+	relayEchoes(t, held)
+}
+
+// A connection that dies between the proof and the flow's answer is a dead one too.
+func TestNekoRelayDiesAfterProof(t *testing.T) {
+	node, app, leaf := relayEntry(t)
+	port := relayLink(t, node, func(to, from net.Conn, number int, down bool) {
+		defer to.Close()
+		buffer := make([]byte, 32<<10)
+		for {
+			n, err := from.Read(buffer)
+			if n > 0 && !(number == 1 && down && node.flows.Load() > 0) {
+				_, _ = to.Write(buffer[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	})
+	started := time.Now()
+	if err := attestEcho(t, relayClient(t, port, leaf, app, ""), "bank-inside"); err != nil || time.Since(started) > 9*time.Second {
+		t.Fatalf("after %s: %v", time.Since(started), err)
 	}
 }

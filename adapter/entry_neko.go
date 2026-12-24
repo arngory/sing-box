@@ -16,9 +16,11 @@ type EntryOutbound interface {
 	EntryReady(ctx context.Context) error
 	// EntryProven: EntryReady would be nil at once.
 	EntryProven() bool
-	// EntryAlive is nil where the server has answered anything since the time given, or answers now: a flow that waits
-	// then waits for its destination, not for a connection that is dead.
-	EntryAlive(ctx context.Context, since time.Time) error
+	// EntryHeard: something of a flow has come from the server since then, its bytes or the answer to its opening.
+	EntryHeard(since time.Time) bool
+	// EntryAlive asks the server for an answer: an error where nothing at all comes while ctx lasts. A flow that waits
+	// then waits on a dead connection, not for its destination.
+	EntryAlive(ctx context.Context) error
 	// EntryReset closes the outbound's connections: the next flow makes a new one.
 	EntryReset()
 }

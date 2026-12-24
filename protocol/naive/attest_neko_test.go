@@ -49,6 +49,7 @@ type attestApp struct {
 	register int
 	// delay: how long a signature takes; onRegister: hears of an unknown key before the next signature
 	delay      time.Duration
+	hang       atomic.Bool
 	onRegister func()
 }
 
@@ -71,6 +72,9 @@ func (a *attestApp) AttestSign(nodeID string, message []byte) ([]byte, []byte, e
 		return nil, nil, errors.New("no key for this node")
 	}
 	time.Sleep(a.delay)
+	for a.hang.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
 	a.access.Lock()
 	key, keyID := a.key, a.keyID
 	a.access.Unlock()
@@ -155,7 +159,6 @@ func (n *attestNode) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := r.Context().Value(attestConnKey{}).(*attestConnState)
-	flusher := w.(http.Flusher)
 	refuse := func(why string) {
 		w.Header().Set("Padding", strings.Repeat("~", 16))
 		w.Header().Set("Niko-Refused", why)
@@ -184,6 +187,12 @@ func (n *attestNode) serve(w http.ResponseWriter, r *http.Request) {
 		refuse("attest")
 		return
 	}
+	n.relay(w, r)
+}
+
+// relay dials the CONNECT's destination and copies
+func (n *attestNode) relay(w http.ResponseWriter, r *http.Request) {
+	flusher := w.(http.Flusher)
 	var dialer net.Dialer
 	out, err := dialer.DialContext(r.Context(), "tcp", r.Host)
 	if err != nil {

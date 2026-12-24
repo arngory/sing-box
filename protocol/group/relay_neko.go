@@ -201,7 +201,7 @@ const relayTries = 3
 // asked once more on a new one. So is a flow that a new network cut off.
 func (r *Relay) dialEntry(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	for try, again := 1, true; ; try++ {
-		generation, worked, down := r.state()
+		generation, _, down := r.state()
 		if down != nil {
 			return nil, down
 		}
@@ -212,7 +212,9 @@ func (r *Relay) dialEntry(ctx context.Context, network string, destination M.Soc
 		if ctx.Err() != nil || result == relayAnswered || result == relayRefusedFlow {
 			return nil, err
 		}
-		if now, _, _ := r.state(); now != generation {
+		// worked, before this try or within it: a silent connection then is one that died
+		now, worked, _ := r.state()
+		if now != generation {
 			if try < relayTries {
 				continue
 			}
@@ -226,7 +228,9 @@ func (r *Relay) dialEntry(ctx context.Context, network string, destination M.Soc
 			}
 			continue
 		}
-		if !r.setDown(generation, result == relayUnready || result == relayDead, err) && try < relayTries {
+		// a proof that holds already and a silent entry: that proof is no word of the entry's to come back at
+		unready := result == relayUnready || result == relayDead && !r.entry.(adapter.EntryOutbound).EntryProven()
+		if !r.setDown(generation, unready, err) && try < relayTries {
 			continue
 		}
 		return nil, err
@@ -261,10 +265,9 @@ func (r *Relay) tryEntry(ctx context.Context, network string, destination M.Sock
 		unready bool
 		err     error
 	}
-	// started before the dial: an answer to anything after it says that the connection is alive
-	started := time.Now()
 	dialCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	ready := make(chan struct{})
 	result := make(chan opened, 1)
 	go func() {
 		readyCtx, readyCancel := context.WithTimeout(dialCtx, relayReadyWait)
@@ -275,30 +278,53 @@ func (r *Relay) tryEntry(ctx context.Context, network string, destination M.Sock
 			return
 		}
 		r.setWorked(generation)
+		close(ready)
 		conn, err := entry.DialContext(adapter.ContextWithAnswerRequired(dialCtx), network, destination)
 		result <- opened{conn: conn, err: err}
 	}()
 	stall := time.NewTimer(relayStall)
 	defer stall.Stop()
+	// since: the entry has been waited for since then; opening: the flow itself has
+	since, opening, wait := time.Now(), time.Time{}, relayStall
 	var probed chan error
 	for {
 		select {
+		case <-ready:
+			// the wait for the flow begins: what came for the proof says nothing of it
+			ready = nil
+			since, probed = time.Now(), nil
+			opening = since
+			stall.Reset(relayStall)
 		case done := <-result:
 			if done.unready {
 				return nil, relayResultOf(done.err, relayUnready), done.err
 			}
-			return done.conn, relayResultOf(done.err, relayRefused), done.err
+			expired := relayRefused
+			if !opening.IsZero() && entry.EntryHeard(opening) {
+				// the entry serves other flows, on a slow link perhaps: this one had no answer in time
+				expired = relayRefusedFlow
+			}
+			return done.conn, relayResultOf(done.err, expired), done.err
 		case <-stall.C:
-			probed = make(chan error, 1)
+			if entry.EntryHeard(since) {
+				since = time.Now()
+				stall.Reset(wait)
+				continue
+			}
+			asked := make(chan error, 1)
+			probed = asked
 			go func() {
 				probeCtx, probeCancel := context.WithTimeout(dialCtx, relayProbeWait)
 				defer probeCancel()
-				probed <- entry.EntryAlive(probeCtx, started)
+				asked <- entry.EntryAlive(probeCtx)
 			}()
 		case err := <-probed:
+			probed = nil
 			if err == nil {
-				// alive: the flow waits for its destination
-				probed = nil
+				// alive: the flow waits for its destination, and is asked about less often, as each time costs the
+				// phone a signature
+				since, wait = time.Now(), 2*relayStall
+				stall.Reset(wait)
 				continue
 			}
 			// the dial goes on to its end by itself: what it opens now is closed
