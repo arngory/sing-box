@@ -14,6 +14,8 @@ import (
 type connectionFlowController struct {
 	receiveFlowController
 
+	growForUnread bool // neko: Config.GrowConnectionWindowForUnread
+
 	// Protects send-side state, which TryWriteAll can access from application goroutines.
 	sendMutex     sync.Mutex
 	bytesSent     protocol.ByteCount
@@ -57,6 +59,14 @@ func (c *connectionFlowController) IncrementHighestReceived(increment protocol.B
 		return &qerr.TransportError{
 			ErrorCode:    qerr.FlowControlError,
 			ErrorMessage: fmt.Sprintf("received %d bytes for the connection, allowed %d bytes", c.highestReceived, c.receiveWindow),
+		}
+	}
+	// neko: GetWindowUpdate, asked before each packet sent, then finds the window due for an update. One doubling at a
+	// time: the next needs half of the larger window unread
+	if c.growForUnread && c.receiveWindowSize < c.maxReceiveWindowSize && c.highestReceived-c.bytesRead > c.receiveWindowSize/2 {
+		newSize := min(2*c.receiveWindowSize, c.maxReceiveWindowSize)
+		if c.allowWindowIncrease == nil || c.allowWindowIncrease(newSize-c.receiveWindowSize) {
+			c.receiveWindowSize = newSize
 		}
 	}
 	return nil

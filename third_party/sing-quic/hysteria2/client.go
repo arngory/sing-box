@@ -110,6 +110,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		ChromeParrot:                   options.ChromeParrot,
 	}
 	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
+	qtls.GrowForUnread(quicConfig, options.QUICOptions)
 	if len(options.TLSConfig.NextProtos()) == 0 {
 		options.TLSConfig.SetNextProtos([]string{http3.NextProtoH3})
 	}

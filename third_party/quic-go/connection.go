@@ -548,6 +548,7 @@ func (c *Conn) preSetup() {
 		c.rttStats,
 		c.logger,
 	)
+	c.connFlowController.growForUnread = c.config.GrowConnectionWindowForUnread
 	c.earlyConnReadyChan = make(chan struct{})
 	c.streamsMap = newStreamsMap(
 		c.ctx,

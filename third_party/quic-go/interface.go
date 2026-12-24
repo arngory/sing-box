@@ -142,6 +142,10 @@ type Config struct {
 	// If this value is zero, it will default to 15 MB.
 	// Values larger than the maximum varint (quicvarint.Max) will be clipped to that value.
 	MaxConnectionReceiveWindow uint64
+	// GrowConnectionWindowForUnread (neko): the connection's window also grows, up to MaxConnectionReceiveWindow, when
+	// more than half of it is data the application has not read. Without it a few streams left unread take the whole
+	// window, and every other stream of the connection stops.
+	GrowConnectionWindowForUnread bool
 	// AllowConnectionWindowIncrease is called every time the connection flow controller attempts
 	// to increase the connection flow control window.
 	// If set, the caller can prevent an increase of the window. Typically, it would do so to

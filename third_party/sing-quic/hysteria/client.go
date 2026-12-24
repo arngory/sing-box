@@ -75,6 +75,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		KeepAlivePeriod:                DefaultKeepAlivePeriod,
 	}
 	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
+	qtls.GrowForUnread(quicConfig, options.QUICOptions)
 	if len(options.TLSConfig.NextProtos()) == 0 {
 		options.TLSConfig.SetNextProtos([]string{DefaultALPN})
 	}

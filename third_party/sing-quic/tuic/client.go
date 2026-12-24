@@ -63,6 +63,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		MaxIncomingUniStreams:   1 << 60,
 	}
 	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
+	qtls.GrowForUnread(quicConfig, options.QUICOptions)
 	switch options.CongestionControl {
 	case "":
 		options.CongestionControl = "cubic"
