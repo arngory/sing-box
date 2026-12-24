@@ -1068,3 +1068,90 @@ func TestNekoCDNKeepsPlace(t *testing.T) {
 		t.Fatal("given back: ", left[0].Load(), left[1].Load(), left[2].Load())
 	}
 }
+
+// A closed session whose request waits for the connection behind the frames of others is not one that stands still.
+func TestNekoCDNCloseBehind(t *testing.T) {
+	node := newCDNNode(t)
+	gate := make(chan struct{})
+	var shut atomic.Bool
+	network := newCDNNetwork(t, node.server.addr, func(dst, src net.Conn, _ int32, down bool) {
+		if !down {
+			_ = src.(*net.TCPConn).SetReadBuffer(64 << 10)
+		}
+		buffer := make([]byte, 4<<10)
+		for {
+			n, err := src.Read(buffer)
+			if !down && shut.Load() {
+				<-gate
+			}
+			if _, writeErr := dst.Write(buffer[:n]); err != nil || writeErr != nil {
+				return
+			}
+		}
+	})
+	client := newCDNClient(t, network.addr, func(times *cdnTimes) { times.linger = 500 * time.Millisecond })
+	client.cdn.connect = func(ctx context.Context, _ *atomic.Int64) (net.Conn, net.Conn, error) {
+		conn, err := N.SystemDialer.DialContext(ctx, "tcp", client.serverAddr)
+		if err == nil {
+			_ = conn.(*net.TCPConn).SetWriteBuffer(64 << 10)
+		}
+		return conn, conn, err
+	}
+	conn, other := cdnDial(t, client).(*cdnConn), cdnDial(t, client)
+	for _, c := range []net.Conn{conn, other} {
+		if err := cdnEchoes(c, 100); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shut.Store(true)
+	if _, err := other.Write(make([]byte, 1<<20)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	const size = 200 << 10
+	if _, err := conn.Write(make([]byte, size)); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	time.Sleep(1200 * time.Millisecond)
+	conn.access.Lock()
+	holding, begun := conn.holding, conn.started == conn.number
+	conn.access.Unlock()
+	close(gate)
+	if holding != 1 || begun {
+		t.Error("not behind the others: ", holding, begun)
+	}
+	<-conn.ctx.Done()
+	echo := node.session(conn.id)
+	echo.access.Lock()
+	defer echo.access.Unlock()
+	if echo.bytes != size+100 {
+		t.Fatalf("%d of %d bytes", echo.bytes, size+100)
+	}
+}
+
+// A Write that waits for room ends with the session, whose next piece waits for a place.
+func TestNekoCDNWriteEnds(t *testing.T) {
+	node := newCDNNode(t)
+	client := newCDNClient(t, node.server.addr)
+	conn := cdnDial(t, client)
+	if err := cdnEchoes(conn, 100); err != nil {
+		t.Fatal(err)
+	}
+	defer cdnFill(client.cdn.sending)()
+	written := make(chan error, 1)
+	go func() {
+		_, err := conn.Write(make([]byte, 2*cdnAhead))
+		written <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	_ = conn.SetReadDeadline(time.Now().Add(-time.Second))
+	select {
+	case err := <-written:
+		if err == nil {
+			t.Fatal("all written")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the Write waits on")
+	}
+}

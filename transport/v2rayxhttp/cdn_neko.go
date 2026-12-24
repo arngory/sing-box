@@ -55,10 +55,8 @@ type cdnTimes struct {
 	postAgain time.Duration
 	// a node that is busy (503) is asked again for this long
 	postBusy time.Duration
-	// after Close: what was written goes out as long as some of it moves within linger, for lingerMost in all, and the
-	// node hands on what it has answered for
+	// after Close: what was written goes out as long as some of it moves within linger, for lingerMost in all
 	linger, lingerMost time.Duration
-	lastAnswer         time.Duration
 }
 
 var cdnDefaultTimes = cdnTimes{
@@ -66,7 +64,7 @@ var cdnDefaultTimes = cdnTimes{
 	failedFor: 10 * time.Second, closedFor: time.Second,
 	suspect: 5 * time.Second, pingWait: 10 * time.Second, quiet: 30 * time.Second, idle: 5 * time.Minute,
 	dead: 120 * time.Second, postWait: 130 * time.Second, postAgain: 200 * time.Millisecond,
-	postBusy: 30 * time.Second, linger: 10 * time.Second, lingerMost: 10 * time.Minute, lastAnswer: 300 * time.Millisecond,
+	postBusy: 30 * time.Second, linger: 10 * time.Second, lingerMost: 10 * time.Minute,
 }
 
 const (

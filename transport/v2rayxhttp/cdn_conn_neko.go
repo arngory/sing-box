@@ -77,7 +77,6 @@ type cdnConn struct {
 	size    int    // of the next full piece
 	number  uint64
 	last    time.Time // when a piece last left
-	answer  time.Time // when one was last answered
 	later   *time.Timer
 	upErr   error
 	noMore  bool         // the node has ended the stream: what is still written goes nowhere
@@ -414,6 +413,12 @@ func (c *cdnConn) place(large bool) {
 	c.placing = false
 	c.waiting--
 	if places == nil {
+		// the session has ended, and a Write that waits for room ends with it
+		if c.upErr == nil {
+			c.upErr = c.ctx.Err()
+		}
+		c.queue = nil
+		c.signalLocked()
 		return
 	}
 	c.moved.Add(1)
@@ -463,7 +468,6 @@ func (c *cdnConn) post(number uint64, piece []byte, places *cdnPlaces) {
 	defer c.access.Unlock()
 	c.posts--
 	c.flying -= len(piece)
-	c.answer = time.Now()
 	c.moved.Add(1)
 	c.signalLocked()
 	c.sendLocked()
@@ -729,35 +733,22 @@ func (c *cdnConn) finish() {
 	for waits := true; waits; {
 		c.access.Lock()
 		busy := c.upErr == nil && !c.noMore && (len(c.queue) > 0 || c.posts > 0)
-		wait := time.Duration(0)
-		if !busy && c.upErr == nil && !c.answer.IsZero() {
-			wait = c.pool.times.lastAnswer - time.Since(c.answer)
-		}
+		// behind the others' pieces: for its places, or with them for the connection
+		inLine := c.waiting > 0 && c.holding == 0 || c.started != c.number
 		changed := c.changed
 		c.access.Unlock()
-		switch {
-		case busy:
-			select {
-			case <-changed:
-			case <-c.ctx.Done():
-				waits = false
-			case <-timer.C:
-				now := c.moved.Load() // of this session alone: another's bytes do not keep it
-				c.access.Lock()
-				inLine := c.waiting > 0 && c.holding == 0 // behind the others' pieces
-				c.access.Unlock()
-				waits = (now != moved || inLine) && time.Since(started) < c.pool.times.lingerMost
-				moved = now
-				timer.Reset(c.pool.times.linger)
-			}
-		case wait > 0:
-			select {
-			case <-time.After(wait):
-			case <-c.ctx.Done():
-			}
+		if !busy {
+			break // the node hands on what it has answered for (§4)
+		}
+		select {
+		case <-changed:
+		case <-c.ctx.Done():
 			waits = false
-		default:
-			waits = false
+		case <-timer.C:
+			now := c.moved.Load() // of this session alone: another's bytes do not keep it
+			waits = (now != moved || inLine) && time.Since(started) < c.pool.times.lingerMost
+			moved = now
+			timer.Reset(c.pool.times.linger)
 		}
 	}
 	c.failUpload(net.ErrClosed)
