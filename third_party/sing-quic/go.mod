@@ -26,3 +26,6 @@ require (
 	golang.org/x/sys v0.47.0 // indirect
 	golang.org/x/text v0.40.0 // indirect
 )
+
+// neko: Config.GrowConnectionWindowForUnread
+replace github.com/sagernet/quic-go => ../quic-go
