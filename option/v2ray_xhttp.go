@@ -40,6 +40,9 @@ type V2RayXHTTPOptions struct {
 	// enables XMUX with Xray-compatible defaults (see V2RayXHTTPXmuxOptions) —
 	// matching Xray-core, where the pool is always on. See SPECS/TASKS/059.
 	Xmux *V2RayXHTTPXmuxOptions `json:"xmux,omitempty"`
+	// NikoCDN: the server is raycontrol's entry for a CDN (xhttp-b-v1; the link's niko-cdn=1): packet-up with the
+	// download in frames, sessions only on connections that passed its probe. xmux does not apply (neko).
+	NikoCDN bool `json:"niko_cdn,omitempty"`
 
 	// NoGRPCHeader omits the "Content-Type: application/grpc" request header that
 	// the streamed-body modes (stream-one, stream-up) set by default, mirroring

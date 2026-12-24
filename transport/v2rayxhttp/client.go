@@ -83,6 +83,8 @@ type Client struct {
 	// serverName is the TLS server name, the subject of the REUSED `tls` stage a
 	// connection test records for a pooled transport (lx: SPEC 139).
 	serverName string
+	// neko: raycontrol's entry for a CDN (cdn_neko.go), nil for another server
+	cdn *cdnPool
 }
 
 // NewClient builds an XHTTP client transport. The tlsConfig (possibly Reality)
@@ -238,7 +240,7 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		}
 	}
 
-	return &Client{
+	client := &Client{
 		ctx:            ctx,
 		dialer:         dialer,
 		serverAddr:     serverAddr,
@@ -255,10 +257,19 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		httpVersion:    version,
 		noGRPCHeader:   options.NoGRPCHeader,
 		serverName:     serverName,
-	}, nil
+	}
+	if options.NikoCDN {
+		if client.cdn, err = newCDNPool(client, tlsConfig, logger); err != nil {
+			return nil, err
+		}
+	}
+	return client, nil
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+	if c.cdn != nil {
+		return c.cdn.dial(ctx)
+	}
 	sessionID := c.newSessionID()
 	trace := c.traceDial(ctx) // lx: SPEC 139 — the `transport` stage; nil without a test
 	// One pooled connection carries this whole dial: both halves of a split mode
@@ -313,6 +324,9 @@ func (c *Client) dialMode(ctx context.Context, sessionID string, xmuxClient *xmu
 
 func (c *Client) Close() error {
 	c.xmux.Close()
+	if c.cdn != nil {
+		c.cdn.reset()
+	}
 	return nil
 }
 

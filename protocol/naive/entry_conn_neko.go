@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/sagernet/sing-box/common/tcpsent"
 	"github.com/sagernet/sing/common"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -73,7 +74,7 @@ func (h *Outbound) entrySent() (acked uint64, waiting bool) {
 		if conn.tcp == nil {
 			continue
 		}
-		done, queued := socketSent(conn.tcp)
+		done, queued := tcpsent.Of(conn.tcp)
 		acked += done
 		waiting = waiting || queued || conn.writing.Load() > 0
 	}

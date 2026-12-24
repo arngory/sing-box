@@ -1,0 +1,636 @@
+package v2rayxhttp
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+
+	"golang.org/x/net/http2"
+)
+
+// raycontrol's entry for a CDN: a node that echoes a session's upload, behind a network that may freeze a connection.
+
+type cdnNode struct {
+	http.Handler
+	server   *h2cServer
+	probes   atomic.Int32
+	pieces   atomic.Int32
+	probe    func(w http.ResponseWriter, n int32) bool
+	piece    func(w http.ResponseWriter, r *http.Request, n int32) bool
+	download func(w http.ResponseWriter, r *http.Request) bool
+	tick     time.Duration
+	access   sync.Mutex
+	sessions map[string]*cdnEcho
+}
+
+type cdnEcho struct {
+	access sync.Mutex
+	next   uint64
+	held   map[uint64][]byte
+	came   chan []byte
+	twice  int
+}
+
+func newCDNNode(t *testing.T) *cdnNode {
+	node := &cdnNode{sessions: make(map[string]*cdnEcho), tick: time.Hour}
+	node.server = newH2CServer(t, func(w http.ResponseWriter, r *http.Request, _ int) { node.serve(t, w, r) })
+	t.Cleanup(node.server.shutdown)
+	return node
+}
+
+func (c *cdnNode) session(id string) *cdnEcho {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.sessions[id] == nil {
+		c.sessions[id] = &cdnEcho{held: make(map[uint64][]byte), came: make(chan []byte, 1<<16)}
+	}
+	return c.sessions[id]
+}
+
+func (c *cdnNode) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	switch {
+	case parts[0] != "token" || len(parts) < 2:
+		w.WriteHeader(http.StatusNotFound)
+	case r.Method == http.MethodGet && parts[1] == "probe":
+		n := c.probes.Add(1)
+		if c.probe != nil && c.probe(w, n) {
+			return
+		}
+		body := make([]byte, 50<<10)
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		_, _ = w.Write(body)
+	case r.Method == http.MethodGet && len(parts) == 3 && parts[2] == "f1":
+		w.Header().Set("Content-Type", "text/event-stream")
+		if c.download != nil && c.download(w, r) {
+			return
+		}
+		flush := w.(http.Flusher).Flush
+		flush()
+		echo := c.session(parts[1])
+		ticker := time.NewTicker(c.tick)
+		defer ticker.Stop()
+		for {
+			select {
+			case data := <-echo.came:
+				if string(data) == "bye" {
+					_, _ = w.Write([]byte{0xff, 0xff})
+					return
+				}
+				for len(data) > 0 {
+					n := min(len(data), 32<<10)
+					_, _ = w.Write(append(binary.BigEndian.AppendUint16(nil, uint16(n)), data[:n]...))
+					data = data[n:]
+				}
+			case <-ticker.C:
+				_, _ = w.Write([]byte{0, 0})
+			case <-r.Context().Done():
+				return
+			}
+			flush()
+		}
+	case r.Method == http.MethodPost && len(parts) == 3:
+		n := c.pieces.Add(1)
+		if c.piece != nil && c.piece(w, r, n) {
+			return
+		}
+		number, _ := strconv.ParseUint(parts[2], 10, 63)
+		c.take(parts[1], number, r.Body)
+	default:
+		t.Error("an unexpected request: ", r.Method, " ", r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+	}
+}
+
+func (c *cdnNode) take(id string, number uint64, body io.Reader) {
+	data, _ := io.ReadAll(body)
+	echo := c.session(id)
+	echo.access.Lock()
+	defer echo.access.Unlock()
+	if _, held := echo.held[number]; held || number < echo.next {
+		echo.twice++
+		return
+	}
+	echo.held[number] = data
+	for {
+		next, held := echo.held[echo.next]
+		if !held {
+			return
+		}
+		delete(echo.held, echo.next)
+		echo.next++
+		echo.came <- next
+	}
+}
+
+// cdnNetwork passes connections on to the node; pipe, when set, does it for the n-th (from 1).
+type cdnNetwork struct {
+	addr string
+	n    atomic.Int32
+	open atomic.Int32
+}
+
+func newCDNNetwork(t *testing.T, to string, pipe func(dst, src net.Conn, n int32, down bool)) *cdnNetwork {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	network := &cdnNetwork{addr: listener.Addr().String()}
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			server, dialErr := net.Dial("tcp", to)
+			if dialErr != nil {
+				conn.Close()
+				continue
+			}
+			n := network.n.Add(1)
+			network.open.Add(1)
+			go func() {
+				defer server.Close()
+				defer network.open.Add(-1)
+				pipe(server, conn, n, false)
+			}()
+			go func() {
+				defer conn.Close()
+				pipe(conn, server, n, true)
+			}()
+		}
+	}()
+	return network
+}
+
+func cdnPlain(dst, src net.Conn, _ int32, _ bool) { _, _ = io.Copy(dst, src) }
+
+func newCDNClient(t *testing.T, addr string, shorter ...func(*cdnTimes)) *Client {
+	t.Helper()
+	meta, err := normalizeMeta(metaOptions{}, modePacketUp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &Client{
+		ctx: ctx, dialer: N.SystemDialer, serverAddr: M.ParseSocksaddr(addr), scheme: "https", host: "cdn.example",
+		path: "/token", mode: modePacketUp, headers: make(http.Header), paddingRange: intRange{100, 1000}, meta: meta,
+		xmux: newXmuxManager(xmuxConfig{}, nil),
+	}
+	client.cdn = &cdnPool{
+		client: client, times: cdnDefaultTimes, transport: &http2.Transport{DisableCompression: true}, posts: make(chan struct{}, cdnPosts),
+		connect: func(ctx context.Context) (net.Conn, net.Conn, error) {
+			conn, dialErr := N.SystemDialer.DialContext(ctx, "tcp", client.serverAddr)
+			return conn, conn, dialErr
+		},
+	}
+	for _, set := range shorter {
+		set(&client.cdn.times)
+	}
+	t.Cleanup(func() {
+		client.Close()
+		cancel()
+	})
+	return client
+}
+
+func cdnDial(t *testing.T, client *Client) net.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conn, err := client.DialContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func cdnEchoes(conn net.Conn, size int) error {
+	sent := make([]byte, size)
+	_, _ = rand.Read(sent)
+	failed := make(chan error, 1)
+	go func() {
+		_, err := conn.Write(sent)
+		failed <- err
+	}()
+	got := make([]byte, size)
+	if _, err := io.ReadFull(conn, got); err != nil {
+		return err
+	}
+	if !bytes.Equal(got, sent) {
+		return errors.New("other bytes came back")
+	}
+	return <-failed
+}
+
+// Sessions share a proven connection; what is written comes back in its order, of any size.
+func TestNekoCDNEcho(t *testing.T) {
+	node := newCDNNode(t)
+	client := newCDNClient(t, node.server.addr)
+	var group sync.WaitGroup
+	for _, size := range []int{1, 100, 70 << 10, 1 << 20, 5 << 20} {
+		conn := cdnDial(t, client)
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for range 3 {
+				if err := cdnEchoes(conn, size); err != nil {
+					t.Error(size, " bytes: ", err)
+				}
+			}
+		}()
+	}
+	group.Wait()
+	if probes, opened := node.probes.Load(), node.server.opened.Load(); probes != 1 || opened != 1 {
+		t.Fatalf("%d probes, %d connections", probes, opened)
+	}
+}
+
+// Many small writes go in few requests.
+func TestNekoCDNSmallWrites(t *testing.T) {
+	node := newCDNNode(t)
+	conn := cdnDial(t, newCDNClient(t, node.server.addr))
+	const writes = 500
+	go func() {
+		for range writes {
+			_, _ = conn.Write([]byte("0123456789"))
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	if _, err := io.ReadFull(conn, make([]byte, 10*writes)); err != nil {
+		t.Fatal(err)
+	}
+	if pieces := node.pieces.Load(); pieces > 60 {
+		t.Fatal("requests: ", pieces)
+	}
+}
+
+// A connection frozen after its first bytes gets no session: the next one does. With all of them frozen the profile
+// does not work here, and the next flow hears it at once.
+func TestNekoCDNFrozen(t *testing.T) {
+	shorter := func(times *cdnTimes) { times.silence = 400 * time.Millisecond }
+	for _, frozen := range []int32{1, 3, 100} {
+		t.Run(strconv.Itoa(int(frozen)), func(t *testing.T) {
+			node := newCDNNode(t)
+			network := newCDNNetwork(t, node.server.addr, func(dst, src net.Conn, n int32, down bool) {
+				if down && n <= frozen {
+					_, _ = io.CopyN(dst, src, 19<<10)
+					_, _ = io.Copy(io.Discard, src)
+					return
+				}
+				cdnPlain(dst, src, n, down)
+			})
+			client := newCDNClient(t, network.addr, shorter)
+			started := time.Now()
+			conn, err := client.DialContext(context.Background())
+			if frozen > cdnTries {
+				if err == nil || network.n.Load() != cdnTries || time.Since(started) > 6*time.Second {
+					t.Fatalf("%d connections, %s: %v", network.n.Load(), time.Since(started), err)
+				}
+				started = time.Now()
+				if _, err = client.DialContext(context.Background()); err == nil || time.Since(started) > 100*time.Millisecond {
+					t.Fatalf("the next after %s: %v", time.Since(started), err)
+				}
+				client.Close() // a new network: asked again
+				if _, err = client.DialContext(context.Background()); err == nil || network.n.Load() != 2*cdnTries {
+					t.Fatalf("another network: %d connections, %v", network.n.Load(), err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err = cdnEchoes(conn, 100<<10); err != nil || network.n.Load() != frozen+1 {
+				t.Fatalf("%d connections: %v", network.n.Load(), err)
+			}
+		})
+	}
+}
+
+// 429 and 503 say nothing of the connection: it is taken. The site's answer is the server's: no other is tried.
+func TestNekoCDNProbeStatus(t *testing.T) {
+	for status, passes := range map[int]bool{429: true, 503: true, 404: false, 400: false} {
+		node := newCDNNode(t)
+		node.probe = func(w http.ResponseWriter, _ int32) bool {
+			w.WriteHeader(status)
+			return true
+		}
+		client := newCDNClient(t, node.server.addr)
+		conn, err := client.DialContext(context.Background())
+		if (err == nil) != passes || node.probes.Load() != 1 {
+			t.Fatalf("%d: %d probes, %v", status, node.probes.Load(), err)
+		}
+		if err == nil {
+			if err = cdnEchoes(conn, 1000); err != nil {
+				t.Fatalf("%d: %v", status, err)
+			}
+			conn.Close()
+		}
+	}
+}
+
+// A slow link whose probe takes long, but moves, is a good one.
+func TestNekoCDNSlow(t *testing.T) {
+	shorter := func(times *cdnTimes) { times.silence = 400 * time.Millisecond }
+	node := newCDNNode(t)
+	network := newCDNNetwork(t, node.server.addr, func(dst, src net.Conn, _ int32, down bool) {
+		buffer := make([]byte, 2<<10)
+		for {
+			n, err := src.Read(buffer)
+			if _, writeErr := dst.Write(buffer[:n]); err != nil || writeErr != nil {
+				return
+			}
+			if down {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+	})
+	conn := cdnDial(t, newCDNClient(t, network.addr, shorter))
+	if network.n.Load() != 1 {
+		t.Fatal("connections: ", network.n.Load())
+	}
+	if err := cdnEchoes(conn, 1000); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A piece cut on its way, or whose answer was lost, is sent again with its number and counts once. The node's limits
+// end the session.
+func TestNekoCDNPieceAgain(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		fail func(node *cdnNode, w http.ResponseWriter, r *http.Request)
+		ends bool
+	}{
+		{"cut", func(_ *cdnNode, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(400) }, false},
+		{"the CDN's own", func(_ *cdnNode, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(520) }, false},
+		{"answer lost", func(node *cdnNode, _ http.ResponseWriter, r *http.Request) {
+			parts := strings.Split(r.URL.Path, "/")
+			number, _ := strconv.ParseUint(parts[3], 10, 63)
+			node.take(parts[2], number, r.Body)
+			panic(http.ErrAbortHandler)
+		}, false},
+		{"limit", func(_ *cdnNode, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(429) }, true},
+		{"busy", func(_ *cdnNode, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }, true},
+		{"over", func(_ *cdnNode, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(410) }, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			node := newCDNNode(t)
+			node.piece = func(w http.ResponseWriter, r *http.Request, n int32) bool {
+				if n == 2 {
+					test.fail(node, w, r)
+					return true
+				}
+				return false
+			}
+			conn := cdnDial(t, newCDNClient(t, node.server.addr))
+			if err := cdnEchoes(conn, 10); err != nil {
+				t.Fatal(err)
+			}
+			if err := cdnEchoes(conn, 300<<10); (err != nil) != test.ends {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// The stream's own end is an EOF; any other end of the body is an error.
+func TestNekoCDNEnd(t *testing.T) {
+	node := newCDNNode(t)
+	client := newCDNClient(t, node.server.addr)
+	conn := cdnDial(t, client)
+	if _, err := conn.Write([]byte("bye")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Read(make([]byte, 10)); err != io.EOF {
+		t.Fatal("the stream's end: ", err)
+	}
+	for name, body := range map[string][]byte{"no frame": nil, "after a frame": {0, 1, 'x'}, "within a frame": {0, 9, 'x'}, "within a length": {0, 1, 'x', 0}} {
+		node.download = func(w http.ResponseWriter, _ *http.Request) bool {
+			_, _ = w.Write(body)
+			return true
+		}
+		if data, err := io.ReadAll(cdnDial(t, client)); err == nil {
+			t.Fatalf("%s: a cut body read as an end, %q", name, data)
+		}
+	}
+	// a page of the CDN's in place of the stream
+	node.download = func(w http.ResponseWriter, _ *http.Request) bool {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html>"))
+		return true
+	}
+	if _, err := cdnDial(t, client).Read(make([]byte, 10)); err == nil {
+		t.Fatal("a page read as the stream")
+	}
+}
+
+// Empty frames keep a silent stream; without them it is cut. An app that does not read is no silence.
+func TestNekoCDNSilence(t *testing.T) {
+	shorter := func(times *cdnTimes) { times.dead = 600 * time.Millisecond }
+	node := newCDNNode(t)
+	client := newCDNClient(t, node.server.addr, shorter)
+	read := func(conn net.Conn) chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := conn.Read(make([]byte, 10))
+			done <- err
+		}()
+		return done
+	}
+	started := time.Now()
+	if err := <-read(cdnDial(t, client)); err == nil || time.Since(started) > 2*time.Second {
+		t.Fatalf("silent for %s: %v", time.Since(started), err)
+	}
+	idle := cdnDial(t, client)
+	time.Sleep(1500 * time.Millisecond)
+	if err := cdnEchoes(idle, 10); err != nil {
+		t.Fatal("not read for a while: ", err)
+	}
+	framed := newCDNNode(t)
+	framed.tick = 200 * time.Millisecond
+	conn := cdnDial(t, newCDNClient(t, framed.server.addr, shorter))
+	done := read(conn)
+	time.Sleep(1500 * time.Millisecond)
+	if _, err := conn.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal("with empty frames: ", err)
+	}
+}
+
+// A connection that freezes later: a request without an answer has it asked, and it is closed. New sessions go on
+// another one before that.
+func TestNekoCDNFreezesLater(t *testing.T) {
+	shorter := func(times *cdnTimes) { times.suspect = 300 * time.Millisecond; times.pingWait = time.Second }
+	node := newCDNNode(t)
+	var frozen atomic.Bool
+	network := newCDNNetwork(t, node.server.addr, func(dst, src net.Conn, n int32, _ bool) {
+		buffer := make([]byte, 32<<10)
+		for {
+			read, err := src.Read(buffer)
+			if err != nil {
+				return
+			}
+			if n == 1 && frozen.Load() {
+				continue
+			}
+			if _, err = dst.Write(buffer[:read]); err != nil {
+				return
+			}
+		}
+	})
+	client := newCDNClient(t, network.addr, shorter)
+	conn := cdnDial(t, client)
+	if err := cdnEchoes(conn, 1000); err != nil {
+		t.Fatal(err)
+	}
+	frozen.Store(true)
+	started := time.Now()
+	failed := make(chan error, 1)
+	go func() { failed <- cdnEchoes(conn, 1000) }()
+	time.Sleep(500 * time.Millisecond)
+	if err := cdnEchoes(cdnDial(t, client), 1000); err != nil || network.n.Load() != 2 {
+		t.Fatalf("another session: %d connections, %v", network.n.Load(), err)
+	}
+	if err := <-failed; err == nil || time.Since(started) > 3*time.Second {
+		t.Fatalf("the frozen one after %s: %v", time.Since(started), err)
+	}
+}
+
+// The node holds a piece's answer back while the destination takes nothing: that is no dead connection.
+func TestNekoCDNHeldPiece(t *testing.T) {
+	shorter := func(times *cdnTimes) { times.suspect = 200 * time.Millisecond; times.pingWait = 500 * time.Millisecond }
+	node := newCDNNode(t)
+	node.piece = func(_ http.ResponseWriter, _ *http.Request, n int32) bool {
+		if n == 1 {
+			time.Sleep(2 * time.Second)
+		}
+		return false
+	}
+	conn := cdnDial(t, newCDNClient(t, node.server.addr, shorter))
+	if err := cdnEchoes(conn, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if node.server.opened.Load() != 1 {
+		t.Fatal("connections: ", node.server.opened.Load())
+	}
+}
+
+// An upload that fills a slow link holds the question back too, and is no dead connection.
+func TestNekoCDNSlowUpload(t *testing.T) {
+	shorter := func(times *cdnTimes) { times.suspect = 300 * time.Millisecond; times.pingWait = 700 * time.Millisecond }
+	node := newCDNNode(t)
+	network := newCDNNetwork(t, node.server.addr, func(dst, src net.Conn, _ int32, down bool) {
+		if !down {
+			_ = src.(*net.TCPConn).SetReadBuffer(8 << 10)
+		}
+		buffer := make([]byte, 4<<10)
+		for {
+			n, err := src.Read(buffer)
+			if _, writeErr := dst.Write(buffer[:n]); err != nil || writeErr != nil {
+				return
+			}
+			if !down {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+	})
+	conn := cdnDial(t, newCDNClient(t, network.addr, shorter))
+	if err := cdnEchoes(conn, 800<<10); err != nil || network.n.Load() != 1 {
+		t.Fatalf("%d connections: %v", network.n.Load(), err)
+	}
+}
+
+// What was written before Close arrives; the session's place and the connection are given back.
+func TestNekoCDNClose(t *testing.T) {
+	shorter := func(times *cdnTimes) { times.idle = 300 * time.Millisecond }
+	node := newCDNNode(t)
+	network := newCDNNetwork(t, node.server.addr, cdnPlain)
+	client := newCDNClient(t, network.addr, shorter)
+	conn := cdnDial(t, client)
+	if _, err := conn.Write(make([]byte, 1<<20)); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if _, err := conn.Write([]byte("x")); err == nil {
+		t.Fatal("written after Close")
+	}
+	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {
+		t.Fatal("read after Close: ", err)
+	}
+	for started := time.Now(); network.open.Load() != 0; time.Sleep(20 * time.Millisecond) {
+		if time.Since(started) > 5*time.Second {
+			t.Fatal("the connection stays")
+		}
+	}
+	echo := node.session(conn.(*cdnConn).id)
+	echo.access.Lock()
+	defer echo.access.Unlock()
+	if len(echo.held) != 0 || echo.next == 0 {
+		t.Fatal("pieces missing: ", echo.next, " in order, held ", len(echo.held))
+	}
+}
+
+// Deadlines on both ways, the write's when nothing is taken.
+func TestNekoCDNDeadlines(t *testing.T) {
+	node := newCDNNode(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	node.piece = func(http.ResponseWriter, *http.Request, int32) bool {
+		<-release
+		return true
+	}
+	client := newCDNClient(t, node.server.addr)
+	conn := cdnDial(t, client)
+	_ = conn.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+	n, err := conn.Write(make([]byte, 2*cdnAhead))
+	var timeout net.Error
+	if !errors.As(err, &timeout) || !timeout.Timeout() || n != cdnAhead {
+		t.Fatalf("written %d: %v", n, err)
+	}
+	conn = cdnDial(t, client)
+	_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err = conn.Read(make([]byte, 1)); !errors.As(err, &timeout) || !timeout.Timeout() {
+		t.Fatal("read: ", err)
+	}
+}
+
+// More sessions than one connection takes open another, each once proven.
+func TestNekoCDNManySessions(t *testing.T) {
+	node := newCDNNode(t)
+	client := newCDNClient(t, node.server.addr)
+	var group sync.WaitGroup
+	for range cdnSessions + 10 {
+		conn := cdnDial(t, client)
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			if err := cdnEchoes(conn, 200<<10); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	group.Wait()
+	if opened, probes := node.server.opened.Load(), node.probes.Load(); opened != 2 || probes != 2 {
+		t.Fatalf("%d connections, %d probes", opened, probes)
+	}
+}
