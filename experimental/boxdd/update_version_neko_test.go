@@ -1,6 +1,28 @@
 package boxdd
 
-import "testing"
+import (
+	"errors"
+	"os"
+	"testing"
+)
+
+func TestNekoRefuseOthersCore(t *testing.T) {
+	for _, test := range []struct {
+		owner   string
+		err     error
+		refused bool
+	}{
+		{owner: "alice"},
+		{owner: "bob", refused: true},
+		{owner: "", refused: true},
+		{err: os.ErrNotExist, refused: true},
+		{err: errors.New("unreadable"), refused: true},
+	} {
+		if err := refuseOthersCore("alice", func() (string, error) { return test.owner, test.err }); (err != nil) != test.refused {
+			t.Errorf("%q, %v: %v", test.owner, test.err, err)
+		}
+	}
+}
 
 func TestNekoNewerVersion(t *testing.T) {
 	for _, test := range []struct {

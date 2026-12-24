@@ -50,6 +50,10 @@ func newPlatformInterface(daemonInstance *Daemon) (daemonPlatform, error) {
 	if result != 0 {
 		return nil, E.Cause(syscall.Errno(result), "disable predefined registry handle cache")
 	}
+	// niko: the installer that brought this version, unless it runs still
+	if !privateMode {
+		removeUpdateCopy()
+	}
 	return &windowsPlatformInterface{
 		daemon:             daemonInstance,
 		systemProxyEnabled: true,

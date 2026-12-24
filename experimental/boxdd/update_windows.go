@@ -5,6 +5,7 @@ package boxdd
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,14 @@ func (d *Daemon) installUpdate(identity peerIdentity, installerPath string) (*In
 	if installerPath == "" {
 		return nil, status.Error(codes.InvalidArgument, "missing update installer path")
 	}
+	// niko: a share is read with the computer's own account, and its server says each time anew what the file is
+	if volume := filepath.VolumeName(installerPath); len(volume) != 2 || volume[1] != ':' || !filepath.IsAbs(installerPath) {
+		return nil, status.Error(codes.InvalidArgument, "the update installer is not on a drive of this computer")
+	}
+	err := d.refuseOthersCore(identity.UserID)
+	if err != nil {
+		return nil, err
+	}
 	platform := d.platform.(*windowsPlatformInterface)
 	platform.updateAccess.Lock()
 	if platform.updateInProgress {
@@ -42,12 +51,19 @@ func (d *Daemon) installUpdate(identity peerIdentity, installerPath string) (*In
 		if started {
 			return
 		}
+		removeUpdateCopy()
 		platform.updateAccess.Lock()
 		platform.updateInProgress = false
 		platform.updateAccess.Unlock()
 	}()
 
-	installer, err := openLockedExecutable(installerPath)
+	// niko: what is checked and run is the service's own copy, which the user who gave the file cannot change. The
+	// installer reads itself again by its path once it runs, when no handle of ours holds a file in the user's folder
+	copied, err := copyUpdateInstaller(installerPath)
+	if err != nil {
+		return nil, E.Cause(err, "copy update installer")
+	}
+	installer, err := openLockedExecutable(copied)
 	if err != nil {
 		return nil, E.Cause(err, "open update installer")
 	}
@@ -94,6 +110,48 @@ func (d *Daemon) installUpdate(identity peerIdentity, installerPath string) (*In
 	return &InstallUpdateResponse{Result: InstallUpdateResult_INSTALL_UPDATE_RESULT_STARTED}, nil
 }
 
+// maxUpdateInstaller bounds the copy, which any user of the computer may ask for.
+const maxUpdateInstaller = 512 << 20
+
+// updateCopyDirectory is in the service's working directory: SYSTEM's, the administrators' and the service's alone
+// (windowsWorkingDirectorySecurityDescriptors), and so is what is made in it.
+func updateCopyDirectory() string { return filepath.Join(workingDirectory, "update") }
+
+// removeUpdateCopy: one that still runs stays, for the service's next start.
+func removeUpdateCopy() { _ = os.RemoveAll(updateCopyDirectory()) }
+
+func copyUpdateInstaller(path string) (string, error) {
+	handle, err := openLockedExecutable(path)
+	if err != nil {
+		return "", err
+	}
+	source := os.NewFile(uintptr(handle), path)
+	defer source.Close()
+	information, err := source.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !information.Mode().IsRegular() || information.Size() > maxUpdateInstaller {
+		return "", E.New("no installer: ", information.Size(), " bytes")
+	}
+	directory := updateCopyDirectory()
+	err = os.RemoveAll(directory)
+	if err != nil {
+		return "", err
+	}
+	err = os.Mkdir(directory, 0o700)
+	if err != nil {
+		return "", err
+	}
+	copied := filepath.Join(directory, "setup.exe")
+	destination, err := os.OpenFile(copied, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	_, err = io.CopyN(destination, source, information.Size())
+	return copied, E.Errors(err, destination.Close())
+}
+
 // installedApplicationVersion is the application's own (neko): a program's window has versions of its own, and the core's
 // says nothing of them.
 func installedApplicationVersion() (string, error) {
@@ -115,6 +173,7 @@ func installedApplicationVersion() (string, error) {
 func (p *windowsPlatformInterface) waitUpdateInstaller(process windows.Handle) {
 	defer windows.CloseHandle(process)
 	_, _ = windows.WaitForSingleObject(process, windows.INFINITE)
+	removeUpdateCopy()
 	p.updateAccess.Lock()
 	p.updateInProgress = false
 	p.updateAccess.Unlock()
