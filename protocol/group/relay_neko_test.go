@@ -18,7 +18,7 @@ func TestNekoRelayPassing(t *testing.T) {
 		if !relay.setDown(0, true, why) {
 			t.Fatal("another network")
 		}
-		return time.Until(relay.downUntil).Round(time.Second)
+		return time.Until(relay.tcp.until).Round(time.Second)
 	}
 	if got := down(errors.New("refused")); got != relayDownFor {
 		t.Fatal("any refusal: ", got)
@@ -26,15 +26,15 @@ func TestNekoRelayPassing(t *testing.T) {
 	if got := down(passing); got != relayPassingFor {
 		t.Fatal("a passing one: ", got)
 	}
-	relay.passingSince = relay.passingSince.Add(-relayPassingLimit)
+	relay.tcp.passingSince = relay.tcp.passingSince.Add(-relayPassingLimit)
 	if got := down(passing); got != relayDownFor {
 		t.Fatal("one that does not pass: ", got)
 	}
-	relay.downUntil = time.Now().Round(0).Add(-relayPassingGap - time.Second)
+	relay.tcp.until = time.Now().Round(0).Add(-relayPassingGap - time.Second)
 	if got := down(passing); got != relayPassingFor {
 		t.Fatal("long after: ", got)
 	}
-	relay.passingSince = relay.passingSince.Add(-relayPassingLimit)
+	relay.tcp.passingSince = relay.tcp.passingSince.Add(-relayPassingLimit)
 	relay.setWorked(0)
 	if got := down(passing); got != relayPassingFor {
 		t.Fatal("after the entry worked: ", got)

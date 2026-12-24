@@ -123,6 +123,11 @@ type attestNode struct {
 	// flows: the CONNECTs but the proof's; answer, where set, answers them in the node's place
 	flows  atomic.Int32
 	answer func(w http.ResponseWriter, r *http.Request)
+	// the same of connect-udp requests, over QUIC (startAttestUDP), and its connections
+	udpFlows  atomic.Int32
+	udpAnswer func(w http.ResponseWriter, r *http.Request)
+	udpConns  atomic.Int32
+	udpProofs atomic.Int32
 }
 
 type attestConnKey struct{}
@@ -167,12 +172,19 @@ func (n *attestNode) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 	}
 	if r.Host == "attest.niko.arpa:0" {
+		if r.ProtoMajor == 3 {
+			n.udpProofs.Add(1)
+		}
 		n.prove(w, r, state)
 		return
 	}
-	n.flows.Add(1)
-	if n.answer != nil {
-		n.answer(w, r)
+	flows, answer, serve := &n.flows, n.answer, n.relay
+	if r.ProtoMajor == 3 {
+		flows, answer, serve = &n.udpFlows, n.udpAnswer, n.carryUDP
+	}
+	flows.Add(1)
+	if answer != nil {
+		answer(w, r)
 		return
 	}
 	state.access.Lock()
@@ -189,7 +201,7 @@ func (n *attestNode) serve(w http.ResponseWriter, r *http.Request) {
 		refuse("attest")
 		return
 	}
-	n.relay(w, r)
+	serve(w, r)
 }
 
 // relay dials the CONNECT's destination and copies

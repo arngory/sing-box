@@ -311,6 +311,43 @@ func (a *attester) forget() {
 	a.access.Unlock()
 }
 
+// proven waits for a proof that holds
+func (a *attester) proven(ctx context.Context) error {
+	if a.attested() {
+		return nil
+	}
+	return a.prove(ctx)
+}
+
+// unanswered: the proof under way has no word of the server's yet; true too for one that ended in an error of its own
+func (a *attester) unanswered() bool {
+	a.access.Lock()
+	defer a.access.Unlock()
+	if a.flight == nil {
+		return true
+	}
+	select {
+	case <-a.flight.answered:
+		return false
+	default:
+		return !a.flight.unasked
+	}
+}
+
+// current is the generation a proof would be of now
+func (a *attester) current() uint64 {
+	a.access.Lock()
+	defer a.access.Unlock()
+	return a.generation
+}
+
+// forgetOf drops the proof of generation, not one that has taken its place
+func (a *attester) forgetOf(generation uint64) {
+	if a.current() == generation {
+		a.forget()
+	}
+}
+
 // refused: the node refused a flow without a tag for want of a proof (attest or attest-required, §7.3). The
 // connection is not proven, so the outbound proves again, at most once in attestRefusedGap: a refusal inside the gap
 // sets the proof for its end rather than being dropped.
@@ -602,10 +639,10 @@ func (a *attester) streamHeader(set string) http.Header {
 
 // EntryReady: the server answers and holds the phone for proven (adapter.EntryOutbound)
 func (h *Outbound) EntryReady(ctx context.Context) error {
-	if h.attest == nil || h.attest.attested() {
+	if h.attest == nil {
 		return nil
 	}
-	return h.attest.prove(ctx)
+	return h.attest.proven(ctx)
 }
 
 func (h *Outbound) EntryProven() bool {

@@ -12,6 +12,8 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -68,19 +70,40 @@ type Relay struct {
 	fallback    adapter.Outbound
 
 	access sync.Mutex
-	// downUntil is on the wall clock: the monotonic one stands still while the device sleeps
-	downUntil time.Time
-	downWhy   error
-	// downUnready: it was not ready in time; a proof that came after all ends that
-	downUnready bool
-	// passingSince: when the refusals of adapter.EntryPassing in a row began
-	passingSince time.Time
+	// tcp and udp: whether the entry takes each, they are connections of their own (under access)
+	tcp, udp relayDown
 	// network goes up with each new network and each reset of the entry's connections: a failure on the ones before
 	// says nothing of the ones now
 	network uint64
 	// worked: the entry has taken a flow, or proved the phone, on the connections of this network
 	worked bool
 }
+
+// relayDown is what an entry that did not take the device is remembered by.
+type relayDown struct {
+	// until is on the wall clock: the monotonic one stands still while the device sleeps
+	until time.Time
+	why   error
+	// unready: it was not ready in time; a proof that came after all ends that
+	unready bool
+	// passingSince: when the refusals of adapter.EntryPassing in a row began
+	passingSince time.Time
+}
+
+func (d *relayDown) set(unready bool, why error) {
+	now, downFor := time.Now().Round(0), relayDownFor
+	if adapter.IsEntryPassing(why) {
+		if d.passingSince.IsZero() || now.Sub(d.until) > relayPassingGap {
+			d.passingSince = now
+		}
+		if now.Sub(d.passingSince) < relayPassingLimit {
+			downFor = relayPassingFor
+		}
+	}
+	d.until, d.why, d.unready = now.Add(downFor), why, unready
+}
+
+func (d *relayDown) now() bool { return time.Now().Round(0).Before(d.until) }
 
 func NewRelay(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.NikoRelayOutboundOptions) (adapter.Outbound, error) {
 	if options.Outbound == "" {
@@ -94,7 +117,7 @@ func NewRelay(ctx context.Context, router adapter.Router, logger log.ContextLogg
 		dependencies = append(dependencies, options.Fallback)
 	}
 	return &Relay{
-		Adapter:     outbound.NewAdapter(C.TypeNikoRelay, tag, []string{N.NetworkTCP}, dependencies),
+		Adapter:     outbound.NewAdapter(C.TypeNikoRelay, tag, []string{N.NetworkTCP, N.NetworkUDP}, dependencies),
 		manager:     service.FromContext[adapter.OutboundManager](ctx),
 		logger:      logger,
 		entryTag:    options.Outbound,
@@ -137,7 +160,7 @@ func (r *Relay) InterfaceUpdated(ctx context.Context) {
 func (r *Relay) renewed() {
 	r.network++
 	r.worked = false
-	r.downUntil = time.Time{}
+	r.tcp.until, r.udp.until = time.Time{}, time.Time{}
 }
 
 // reset closes the entry's connections of network, unless they are gone already
@@ -156,11 +179,11 @@ func (r *Relay) reset(network uint64) {
 func (r *Relay) state() (network uint64, worked bool, down error) {
 	r.access.Lock()
 	defer r.access.Unlock()
-	if time.Now().Round(0).Before(r.downUntil) {
-		if entry, asks := r.entry.(adapter.EntryOutbound); r.downUnready && asks && entry.EntryProven() {
-			r.downUntil = time.Time{}
+	if r.tcp.now() {
+		if entry, asks := r.entry.(adapter.EntryOutbound); r.tcp.unready && asks && entry.EntryProven() {
+			r.tcp.until = time.Time{}
 		} else {
-			down = r.downWhy
+			down = r.tcp.why
 		}
 	}
 	return r.network, r.worked, down
@@ -171,7 +194,7 @@ func (r *Relay) setWorked(network uint64) {
 	defer r.access.Unlock()
 	if r.network == network {
 		r.worked = true
-		r.passingSince = time.Time{}
+		r.tcp.passingSince = time.Time{}
 	}
 }
 
@@ -182,23 +205,20 @@ func (r *Relay) setDown(network uint64, unready bool, why error) bool {
 	if r.network != network {
 		return false
 	}
-	now, downFor := time.Now().Round(0), relayDownFor
-	if adapter.IsEntryPassing(why) {
-		if r.passingSince.IsZero() || now.Sub(r.downUntil) > relayPassingGap {
-			r.passingSince = now
-		}
-		if now.Sub(r.passingSince) < relayPassingLimit {
-			downFor = relayPassingFor
-		}
-	}
-	r.downUntil = now.Add(downFor)
-	r.downWhy = why
-	r.downUnready = unready
+	r.tcp.set(unready, why)
 	return true
 }
 
 func (r *Relay) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	if N.NetworkName(network) != N.NetworkTCP {
+	switch N.NetworkName(network) {
+	case N.NetworkTCP:
+	case N.NetworkUDP:
+		packetConn, err := r.ListenPacket(ctx, destination)
+		if err != nil {
+			return nil, err
+		}
+		return bufio.NewBindPacketConn(packetConn, destination), nil
+	default:
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
 	conn, err := r.dialEntry(ctx, network, destination)
@@ -377,6 +397,83 @@ func relayResultOf(err error, expired relayResult) relayResult {
 	}
 }
 
+// ListenPacket opens a UDP socket at the entry. The fallback has it only where it has the app's TCP too: UDP that does
+// not pass, in a network that lets none out, is refused while the entry takes the TCP, or the service would see the
+// app come from two countries at once.
 func (r *Relay) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	return nil, E.New("UDP is not supported by outbound: ", r.Tag())
+	_, _, err := r.state()
+	if err == nil || r.fallback == nil {
+		var conn net.PacketConn
+		conn, err = r.listenEntry(ctx, destination)
+		if err == nil {
+			return conn, nil
+		}
+		if ctx.Err() != nil || adapter.IsEntryAnswer(err) {
+			return nil, err
+		}
+		if r.fallback == nil {
+			return nil, E.Cause(err, "the relay's entry, no fallback")
+		}
+		if !relayRefusesFlow(err) && r.takesTCP(ctx) {
+			return nil, E.Cause(err, "the relay's entry takes TCP alone")
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+	}
+	r.logger.InfoContext(ctx, "the relay's entry does not take UDP to ", destination, ", to ", r.fallbackTag, ": ", err)
+	return r.fallback.ListenPacket(ctx, destination)
+}
+
+// relayRefusesFlow: the refusal is of the flow's destination or set, as a TCP flow would have it, not of the device
+func relayRefusesFlow(err error) bool {
+	return relayResultOf(err, relayRefused) == relayRefusedFlow
+}
+
+func (r *Relay) listenEntry(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if !common.Contains(r.entry.Network(), N.NetworkUDP) {
+		return nil, E.New("UDP is not supported by outbound: ", r.entryTag)
+	}
+	for try := 1; ; try++ {
+		r.access.Lock()
+		network, down, why := r.network, r.udp.now(), r.udp.why
+		r.access.Unlock()
+		if down {
+			return nil, why
+		}
+		conn, err := r.entry.ListenPacket(ctx, destination)
+		r.access.Lock()
+		same := r.network == network
+		if same && err == nil {
+			r.udp = relayDown{}
+		} else if same && ctx.Err() == nil && !adapter.IsEntryAnswer(err) && !relayRefusesFlow(err) {
+			r.udp.set(false, err)
+		}
+		r.access.Unlock()
+		if err == nil || same || ctx.Err() != nil || try == relayTries {
+			return conn, err
+		}
+	}
+}
+
+// takesTCP: the entry takes the device's TCP, as far as is known, and is asked where it is not
+func (r *Relay) takesTCP(ctx context.Context) bool {
+	network, worked, down := r.state()
+	if down != nil || worked {
+		return down == nil
+	}
+	entry, asks := r.entry.(adapter.EntryOutbound)
+	if !asks {
+		return true
+	}
+	readyCtx, cancel := context.WithTimeout(ctx, relayReadyWait)
+	defer cancel()
+	if err := entry.EntryReady(readyCtx); err != nil {
+		if ctx.Err() == nil {
+			r.setDown(network, true, err)
+		}
+		return false
+	}
+	r.setWorked(network)
+	return true
 }

@@ -227,3 +227,11 @@ func NekoSetAttestRefusedGap(gap time.Duration) (restore func()) {
 	attestRefusedGap = gap
 	return func() { attestRefusedGap = old }
 }
+
+// NekoSetEntryUDPTimes sets how long a UDP socket waits for the entry's proof and for its answer, for the tests outside
+// the package.
+func NekoSetEntryUDPTimes(ready, answer time.Duration) (restore func()) {
+	oldReady, oldAnswer := entryUDPReady, entryUDPAnswer
+	entryUDPReady, entryUDPAnswer = ready, answer
+	return func() { entryUDPReady, entryUDPAnswer = oldReady, oldAnswer }
+}

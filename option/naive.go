@@ -43,6 +43,8 @@ type NaiveOutboundOptions struct {
 	// neko: UDP as HTTP/3 datagrams on a second, QUIC connection to the server (raycontrol naive-udp-v1, udp=1 in its
 	// links), on a network where the app has allowed it after its probe (the outbound's SetDatagramAllowed). UDP over
 	// TCP stays the way before that and after a refusal, so it needs udp_over_tcp
+	// With exact_certificates, a relay's own entry (relay-entry-v1 §7.5): the only way of UDP, without udp_over_tcp and
+	// without a probe, on a connection with a proof of its own; a socket the entry does not take is an error
 	UDPDatagram bool `json:"udp_datagram,omitempty"`
 	// neko: with udp_datagram, datagrams are allowed from the start and on every network, without an app's probe:
 	// for a client that does not probe (a plain sing-box, a test). A refusal still sends UDP over TCP until the

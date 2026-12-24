@@ -32,6 +32,14 @@ func relayClient(t *testing.T, port uint16, certificate []byte, app *attestApp, 
 	return outbound
 }
 
+// entryClient: the naive outbound to the entry itself
+func entryClient(t *testing.T, port uint16, certificate []byte, app *attestApp) adapter.Outbound {
+	t.Helper()
+	instance, _ := relayBox(t, port, certificate, app, "")
+	outbound, _ := instance.Outbound().Outbound("entry")
+	return outbound
+}
+
 func relayBox(t *testing.T, port uint16, certificate []byte, app *attestApp, fallback string) (*box.Box, adapter.Outbound) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(include.Context(context.Background()))
@@ -47,6 +55,7 @@ func relayBox(t *testing.T, port uint16, certificate []byte, app *attestApp, fal
 				Username:                    "niko",
 				Password:                    "naive-test",
 				AwaitDial:                   true,
+				UDPDatagram:                 true,
 				ExactCertificates:           badoption.Listable[[]byte]{certificate},
 				Attest:                      &option.NaiveAttestOptions{NodeID: attestTestNode, ListsVersion: 7, UnattestedDeny: true},
 				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{TLS: &option.OutboundTLSOptions{Enabled: true}},
@@ -66,7 +75,12 @@ func relayBox(t *testing.T, port uint16, certificate []byte, app *attestApp, fal
 
 func relayEntry(t *testing.T) (*attestNode, *attestApp, []byte) {
 	t.Helper()
-	pki, app := nekoMakePKI(t), newAttestApp(t)
+	return relayEntryOf(t, nekoMakePKI(t))
+}
+
+func relayEntryOf(t *testing.T, pki nekoPKI) (*attestNode, *attestApp, []byte) {
+	t.Helper()
+	app := newAttestApp(t)
 	leaf := exactLeaf(t, pki)
 	sum := sha256.Sum256(leaf)
 	hash := sha256.New()

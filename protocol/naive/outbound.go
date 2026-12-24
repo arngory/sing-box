@@ -78,6 +78,8 @@ type Outbound struct {
 	awaitDial bool
 	// neko: UDP as HTTP/3 datagrams (the udp_datagram option), nil without it
 	datagram *datagramClient
+	// neko: UDP at a relay's entry (udp_datagram with exact_certificates), nil without it
+	entryUDP *entryUDP
 	// neko: app-attest-v1 (the attest option), nil without it or for a profile that binds nothing
 	attest *attester
 }
@@ -261,6 +263,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	// neko: app-attest-v1, the proof's channel binding and the app that signs (attest_neko.go)
 	var attest *attester
+	var udpAttest *attester
 	exactCertificates := [][]byte(options.ExactCertificates)
 	if len(exactCertificates) > 0 && (trustedRootCertificates != "" || len(publicKeyPins) > 0) {
 		return nil, E.New("exact_certificates replace the roots and the key pins: set one of them")
@@ -285,6 +288,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			attest, err = newAttester(ctx, logger, tag, options.Attest, binding, len(options.ExactCertificates) > 0, app)
 			if err != nil {
 				return nil, err
+			}
+			if len(options.ExactCertificates) > 0 && options.UDPDatagram {
+				// its QUIC connection has a proof of its own (entry_udp_neko.go)
+				udpAttest, err = newAttester(ctx, logger, tag, options.Attest, binding, true, app)
+				if err != nil {
+					return nil, err
+				}
 			}
 			if exact != nil {
 				// the own leaves checked exactly, not taken as roots (§4.2)
@@ -354,6 +364,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	} else {
 		networks = []string{N.NetworkTCP}
 	}
+	isEntry := len(options.ExactCertificates) > 0
+	if isEntry && options.UDPDatagram && !uotOptions.Enabled {
+		networks = append(networks, N.NetworkUDP)
+	}
 	if options.ICMP {
 		networks = append(networks, N.NetworkICMP)
 	}
@@ -364,7 +378,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		client:    client,
 		awaitDial: options.AwaitDial,
 		attest:    attest,
-		entry:     len(options.ExactCertificates) > 0,
+		entry:     isEntry,
 
 		entryConns: conns,
 	}
@@ -374,17 +388,22 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			Version: uotOptions.Version,
 		}
 	}
-	if options.UDPDatagram && attest != nil {
+	var authorization string
+	if options.Username != "" {
+		authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(options.Username+":"+options.Password))
+	}
+	if options.UDPDatagram && isEntry {
+		if naiveOutbound.uotClient != nil {
+			return nil, E.New("udp_over_tcp: a relay's entry (exact_certificates) takes UDP by udp_datagram alone")
+		}
+		naiveOutbound.entryUDP = newEntryUDP(tag, logger, newDatagramClient(ctx, logger, clientOptions, serverName, authorization), udpAttest)
+	} else if options.UDPDatagram && attest != nil {
 		// datagrams go over an engine of their own, whose connections no proof reaches: UDP stays on UoT, over the
 		// proven connections, under app-attest (app-attest-client.md §4.1)
 		logger.Info("attest: udp_datagram off, UDP goes over UDP over TCP")
 	} else if options.UDPDatagram {
 		if naiveOutbound.uotClient == nil {
 			return nil, E.New("udp_datagram needs udp_over_tcp: UDP goes that way until the probe and after a refusal")
-		}
-		var authorization string
-		if options.Username != "" {
-			authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(options.Username+":"+options.Password))
 		}
 		naiveOutbound.datagram = newDatagramClient(ctx, logger, clientOptions, serverName, authorization)
 		if options.UDPDatagramAllowed {
@@ -438,6 +457,10 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if h.datagram != nil {
 		scope.Add(h.datagram.Close)
 	}
+	if h.entryUDP != nil {
+		h.entryUDP.start()
+		scope.Add(h.entryUDP.Close)
+	}
 	if h.icmp != nil {
 		scope.Add(h.icmp.Close)
 	}
@@ -465,8 +488,8 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			// the flow's set, only where this outbound reaches the flow's own destination: a hop of a chain (the
 			// detour of another outbound, which dials its server) gets the flow's metadata too, and its node would
 			// take the set for a flow of its own
-			if metadata := adapter.ContextFrom(ctx); metadata != nil && metadata.NikoAppSet != "" && flowsOwn(metadata, destination) {
-				return h.dialTagged(ctx, destination, metadata.NikoAppSet)
+			if set := flowSet(ctx, destination); set != "" {
+				return h.dialTagged(ctx, destination, set)
 			}
 			h.attest.proveSoon(ctx)
 		}
@@ -499,6 +522,13 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		}
 		return checked, nil
 	case N.NetworkUDP:
+		if h.entryUDP != nil {
+			packetConn, err := h.ListenPacket(ctx, destination)
+			if err != nil {
+				return nil, err
+			}
+			return bufio.NewBindPacketConn(packetConn, destination), nil
+		}
 		if h.uotClient == nil {
 			return nil, E.New("UDP is not supported unless UDP over TCP is enabled")
 		}
@@ -520,6 +550,10 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if h.entryUDP != nil {
+		h.logger.InfoContext(ctx, "outbound datagram packet connection to ", destination)
+		return h.entryUDP.listenPacket(ctx, flowSet(ctx, destination))
+	}
 	if h.uotClient == nil {
 		return nil, E.New("UDP is not supported unless UDP over TCP is enabled")
 	}
@@ -614,6 +648,9 @@ func (h *Outbound) MultiplexEnabled() bool {
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 	h.client.CloseAllConnections()
 	h.datagram.interfaceChanged()
+	if h.entryUDP != nil {
+		h.entryUDP.networkChanged()
+	}
 	if h.attest != nil {
 		h.attest.networkChanged()
 	}
