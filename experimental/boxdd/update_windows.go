@@ -5,13 +5,11 @@ package boxdd
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"unsafe"
 
-	"github.com/sagernet/sing-box/common/badversion"
-	C "github.com/sagernet/sing-box/constant"
-	"github.com/sagernet/sing-box/experimental/libbox"
 	E "github.com/sagernet/sing/common/exceptions"
 
 	"github.com/tailscale/go-winio"
@@ -76,10 +74,15 @@ func (d *Daemon) installUpdate(identity peerIdentity, installerPath string) (*In
 	if !bytes.Equal(installerSigner, platform.daemonSigner) {
 		return &InstallUpdateResponse{Result: InstallUpdateResult_INSTALL_UPDATE_RESULT_SIGNER_MISMATCH}, nil
 	}
-	if !badversion.IsValid(installerIdentity.version) {
-		return nil, status.Error(codes.InvalidArgument, "update installer has an invalid version")
+	installed, err := installedApplicationVersion()
+	if err != nil {
+		return nil, E.Cause(err, "read the installed application's version")
 	}
-	if !libbox.CompareSemver(installerIdentity.version, C.Version) {
+	newer, err := newerVersion(installerIdentity.version, installed)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if !newer {
 		return &InstallUpdateResponse{Result: InstallUpdateResult_INSTALL_UPDATE_RESULT_NOT_NEWER}, nil
 	}
 	installerProcess, err := launchUpdateInstaller(installerFinalPath, identity.SessionID)
@@ -89,6 +92,24 @@ func (d *Daemon) installUpdate(identity peerIdentity, installerPath string) (*In
 	started = true
 	go platform.waitUpdateInstaller(installerProcess)
 	return &InstallUpdateResponse{Result: InstallUpdateResult_INSTALL_UPDATE_RESULT_STARTED}, nil
+}
+
+// installedApplicationVersion is the application's own (neko): a program's window has versions of its own, and the core's
+// says nothing of them.
+func installedApplicationVersion() (string, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	_, applicationPath, err := installedApplicationPath(executable)
+	if err != nil {
+		return "", err
+	}
+	identity, err := windowsExecutableIdentity(applicationPath)
+	if err != nil {
+		return "", err
+	}
+	return identity.version, nil
 }
 
 func (p *windowsPlatformInterface) waitUpdateInstaller(process windows.Handle) {
