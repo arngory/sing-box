@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -82,12 +83,20 @@ func (n *attestNode) carryUDP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func portText(port uint16) string { return strconv.Itoa(int(port)) }
+
 func relayUDPEntry(t *testing.T) (*attestNode, *attestApp, []byte) {
 	t.Helper()
 	pki := nekoMakePKI(t)
-	node, app, leaf := relayEntryOf(t, pki)
-	startAttestUDP(t, pki, node, node.port)
-	return node, app, leaf
+	for {
+		node, app, leaf := relayEntryOf(t, pki)
+		// the number of its TCP port, unless another program has that one for UDP
+		if probe, err := net.ListenPacket("udp4", net.JoinHostPort("127.0.0.1", portText(node.port))); err == nil {
+			probe.Close()
+			startAttestUDP(t, pki, node, node.port)
+			return node, app, leaf
+		}
+	}
 }
 
 func udpEchoServer(t *testing.T) M.Socksaddr {

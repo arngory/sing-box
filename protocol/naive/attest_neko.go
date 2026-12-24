@@ -222,6 +222,8 @@ type attester struct {
 	// generation goes up with forget: a proof that began before it says nothing of the connections after
 	generation uint64
 	flight     *attestFlight
+	// last is the proof that ended last
+	last *attestFlight
 	// started: when the last proof began, so that refusals of flows do not start one proof each; failed: when the
 	// last one failed. deferred: a proof is set for the end of the gap
 	started  time.Time
@@ -319,18 +321,22 @@ func (a *attester) proven(ctx context.Context) error {
 	return a.prove(ctx)
 }
 
-// unanswered: the proof under way has no word of the server's yet; true too for one that ended in an error of its own
+// unanswered: the server was asked for the proof under way, or for the last one, and has not said a word to it
 func (a *attester) unanswered() bool {
 	a.access.Lock()
 	defer a.access.Unlock()
-	if a.flight == nil {
-		return true
+	flight := a.flight
+	if flight == nil {
+		flight = a.last
+	}
+	if flight == nil {
+		return false
 	}
 	select {
-	case <-a.flight.answered:
+	case <-flight.answered:
 		return false
 	default:
-		return !a.flight.unasked
+		return !flight.unasked
 	}
 }
 
@@ -485,6 +491,9 @@ func (a *attester) join() (flight *attestFlight, stale bool) {
 		return a.flight, a.flight.generation != a.generation
 	}
 	flight = &attestFlight{generation: a.generation, answered: make(chan struct{}), done: make(chan struct{})}
+	// the app has not come back from the last signature: this one does not ask
+	flight.unasked = a.signing
+	a.signing = true
 	a.flight = flight
 	a.started = time.Now()
 	go a.fly(flight)
@@ -495,19 +504,14 @@ func (a *attester) fly(flight *attestFlight) {
 	proveCtx, cancel := context.WithTimeout(a.ctx, attestWait)
 	defer cancel()
 	result := make(chan error, 1)
-	a.access.Lock()
-	signing := a.signing
-	a.signing = true
-	a.access.Unlock()
-	if signing {
-		flight.unasked = true
+	if flight.unasked {
 		result <- E.New("attest: the last proof's signature has not come back")
 	} else {
 		go func() {
 			keyID, err := a.proveOnce(proveCtx, flight, nil)
 			if a.exact && err == attestStatusError(0x01) {
-				// a relay may not know the phone's new key yet: once more with the one before it, which the app signs
-				// with after its word of this answer (app-attest-v1 §3.3, §4.2)
+				// a relay may not know the phone's new key yet: once more with the one before it (app-attest-v1 §3.3,
+				// §4.2)
 				_, err = a.proveOnce(proveCtx, flight, keyID)
 			}
 			a.access.Lock()
@@ -524,7 +528,7 @@ func (a *attester) fly(flight *attestFlight) {
 		flight.err = E.Cause(proveCtx.Err(), "attest: the proof")
 	}
 	a.access.Lock()
-	a.flight = nil
+	a.flight, a.last = nil, flight
 	if flight.err != nil {
 		a.failed = time.Now()
 	}
@@ -585,7 +589,7 @@ func (a *attester) proveOnce(ctx context.Context, flight *attestFlight, refused 
 	if err != nil || len(nonce) != attestNonceSize {
 		return nil, &refusedError{error: E.New("attest: no nonce of 32 bytes in the answer")}
 	}
-	keyID, signature, err := a.app.AttestSign(a.nodeIDHex, attestMessage(nonce, a.nodeID, a.binding))
+	keyID, signature, err := a.app.AttestSign(a.nodeIDHex, attestMessage(nonce, a.nodeID, a.binding), refused != nil)
 	if err != nil {
 		return nil, &refusedError{error: E.Cause(err, "attest: sign")}
 	}
@@ -647,6 +651,10 @@ func (h *Outbound) EntryReady(ctx context.Context) error {
 
 func (h *Outbound) EntryProven() bool {
 	return h.attest == nil || h.attest.attested()
+}
+
+func (h *Outbound) EntryUDPProven() bool {
+	return h.entryUDP == nil || h.entryUDP.attest == nil || h.entryUDP.attest.attested()
 }
 
 func (h *Outbound) EntryHeard(since time.Time) bool {

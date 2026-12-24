@@ -75,8 +75,10 @@ type Relay struct {
 	// network goes up with each new network and each reset of the entry's connections: a failure on the ones before
 	// says nothing of the ones now
 	network uint64
-	// worked: the entry has taken a flow, or proved the phone, on the connections of this network
+	// worked: the entry has taken a flow, or proved the phone, on the connections of this network. seen: when it was last
+	// known to (takesTCP)
 	worked bool
+	seen   time.Time
 }
 
 // relayDown is what an entry that did not take the device is remembered by.
@@ -193,7 +195,7 @@ func (r *Relay) setWorked(network uint64) {
 	r.access.Lock()
 	defer r.access.Unlock()
 	if r.network == network {
-		r.worked = true
+		r.worked, r.seen = true, time.Now().Round(0)
 		r.tcp.passingSince = time.Time{}
 	}
 }
@@ -207,6 +209,12 @@ func (r *Relay) setDown(network uint64, unready bool, why error) bool {
 	}
 	r.tcp.set(unready, why)
 	return true
+}
+
+// relayGivenUp: the caller has. Its time may run out for the flow a moment before its context says so
+func relayGivenUp(ctx context.Context) bool {
+	deadline, hasDeadline := ctx.Deadline()
+	return ctx.Err() != nil || hasDeadline && !time.Now().Before(deadline)
 }
 
 func (r *Relay) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -225,7 +233,7 @@ func (r *Relay) DialContext(ctx context.Context, network string, destination M.S
 	if err == nil {
 		return conn, nil
 	}
-	if ctx.Err() != nil || adapter.IsEntryAnswer(err) {
+	if relayGivenUp(ctx) || adapter.IsEntryAnswer(err) {
 		return nil, err
 	}
 	if r.fallback == nil {
@@ -250,7 +258,7 @@ func (r *Relay) dialEntry(ctx context.Context, network string, destination M.Soc
 		if err == nil {
 			return conn, nil
 		}
-		if ctx.Err() != nil || result == relayAnswered || result == relayRefusedFlow {
+		if relayGivenUp(ctx) || result == relayAnswered || result == relayRefusedFlow {
 			return nil, err
 		}
 		// worked, before this try or within it: a silent connection then is one that died
@@ -401,25 +409,36 @@ func relayResultOf(err error, expired relayResult) relayResult {
 // not pass, in a network that lets none out, is refused while the entry takes the TCP, or the service would see the
 // app come from two countries at once.
 func (r *Relay) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	_, _, err := r.state()
-	if err == nil || r.fallback == nil {
+	var err error
+	for try := 1; ; try++ {
+		if _, _, err = r.state(); err != nil && r.fallback != nil {
+			break
+		}
 		var conn net.PacketConn
 		conn, err = r.listenEntry(ctx, destination)
 		if err == nil {
 			return conn, nil
 		}
-		if ctx.Err() != nil || adapter.IsEntryAnswer(err) {
+		if relayGivenUp(ctx) || adapter.IsEntryAnswer(err) {
 			return nil, err
 		}
 		if r.fallback == nil {
 			return nil, E.Cause(err, "the relay's entry, no fallback")
 		}
-		if !relayRefusesFlow(err) && r.takesTCP(ctx) {
-			return nil, E.Cause(err, "the relay's entry takes TCP alone")
+		if relayRefusesFlow(err) {
+			break
 		}
-		if ctx.Err() != nil {
+		takes, changed := r.takesTCP(ctx)
+		if relayGivenUp(ctx) {
 			return nil, err
 		}
+		if changed && try < relayTries {
+			continue
+		}
+		if takes || changed {
+			return nil, E.Cause(err, "the relay's entry takes TCP alone")
+		}
+		break
 	}
 	r.logger.InfoContext(ctx, "the relay's entry does not take UDP to ", destination, ", to ", r.fallbackTag, ": ", err)
 	return r.fallback.ListenPacket(ctx, destination)
@@ -436,6 +455,9 @@ func (r *Relay) listenEntry(ctx context.Context, destination M.Socksaddr) (net.P
 	}
 	for try := 1; ; try++ {
 		r.access.Lock()
+		if entry, asks := r.entry.(adapter.EntryOutbound); r.udp.unready && asks && r.udp.now() && entry.EntryUDPProven() {
+			r.udp.until = time.Time{}
+		}
 		network, down, why := r.network, r.udp.now(), r.udp.why
 		r.access.Unlock()
 		if down {
@@ -446,34 +468,77 @@ func (r *Relay) listenEntry(ctx context.Context, destination M.Socksaddr) (net.P
 		same := r.network == network
 		if same && err == nil {
 			r.udp = relayDown{}
-		} else if same && ctx.Err() == nil && !adapter.IsEntryAnswer(err) && !relayRefusesFlow(err) {
-			r.udp.set(false, err)
+		} else if same && !relayGivenUp(ctx) && !adapter.IsEntryAnswer(err) && !relayRefusesFlow(err) {
+			// a proof that was not made in time goes on, and the UDP is taken again once it is there
+			entry, asks := r.entry.(adapter.EntryOutbound)
+			unready := asks && relayResultOf(err, relayUnready) == relayUnready && !entry.EntryUDPProven()
+			r.udp.set(unready, err)
 		}
 		r.access.Unlock()
-		if err == nil || same || ctx.Err() != nil || try == relayTries {
+		if err == nil || same || relayGivenUp(ctx) || try == relayTries {
 			return conn, err
 		}
 	}
 }
 
-// takesTCP: the entry takes the device's TCP, as far as is known, and is asked where it is not
-func (r *Relay) takesTCP(ctx context.Context) bool {
-	network, worked, down := r.state()
-	if down != nil || worked {
-		return down == nil
-	}
+// takesTCP: the entry takes the device's TCP. It is asked where that is not known, or not of late: with no TCP flow
+// of the app's since, nothing else would find it gone. changed: the network is another one now, and nothing is said of
+// it.
+func (r *Relay) takesTCP(ctx context.Context) (takes, changed bool) {
 	entry, asks := r.entry.(adapter.EntryOutbound)
-	if !asks {
-		return true
-	}
-	readyCtx, cancel := context.WithTimeout(ctx, relayReadyWait)
-	defer cancel()
-	if err := entry.EntryReady(readyCtx); err != nil {
-		if ctx.Err() == nil {
-			r.setDown(network, true, err)
+	for again, renewed := true, false; ; {
+		network, worked, down := r.state()
+		if down != nil || !asks {
+			return down == nil, false
 		}
-		return false
+		if worked {
+			if r.seenLately(entry) {
+				return true, false
+			}
+			aliveCtx, cancel := context.WithTimeout(ctx, relayStall+relayProbeWait)
+			err := entry.EntryAlive(aliveCtx)
+			cancel()
+			if relayGivenUp(ctx) {
+				return false, false
+			}
+			if err == nil {
+				r.setWorked(network)
+				return true, false
+			}
+			if renewed {
+				return false, true
+			}
+			// a connection that died, or the entry did: a new one tells
+			renewed = true
+			r.logger.DebugContext(ctx, "the relay's entry is silent, a new connection: ", err)
+			r.reset(network)
+			continue
+		}
+		readyCtx, cancel := context.WithTimeout(ctx, relayReadyWait)
+		err := entry.EntryReady(readyCtx)
+		cancel()
+		if err == nil {
+			r.setWorked(network)
+			return true, false
+		}
+		if relayGivenUp(ctx) {
+			return false, false
+		}
+		result := relayResultOf(err, relayUnready)
+		if now, _, _ := r.state(); now == network && again && result == relayBroken {
+			// as a TCP flow would (dialEntry)
+			again = false
+			continue
+		}
+		return false, !r.setDown(network, result == relayUnready, err)
 	}
-	r.setWorked(network)
-	return true
+}
+
+// seenLately: the entry has served the device within relayDownFor, as long as a failure is remembered for
+func (r *Relay) seenLately(entry adapter.EntryOutbound) bool {
+	since := time.Now().Round(0).Add(-relayDownFor)
+	r.access.Lock()
+	seen := r.seen
+	r.access.Unlock()
+	return seen.After(since) || entry.EntryHeard(since)
 }

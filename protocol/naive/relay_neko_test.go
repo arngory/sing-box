@@ -494,13 +494,18 @@ func TestNekoRelayHeldFlow(t *testing.T) {
 	}
 }
 
+// renew: the phone registered a new key, which the relay has not learned yet
+func (a *attestApp) renew(t *testing.T) {
+	t.Helper()
+	fresh := newAttestApp(t)
+	a.previous, a.previousID = a.key, a.keyID
+	a.key, a.keyID = fresh.key, fresh.keyID
+}
+
 // A relay that does not know the phone's new key yet is asked once more with the one before it.
 func TestNekoRelayPreviousKey(t *testing.T) {
 	node, app, leaf := relayEntry(t)
-	previous, previousID := app.key, app.keyID
-	fresh := newAttestApp(t)
-	app.key, app.keyID = fresh.key, fresh.keyID
-	app.onRegister = func() { app.key, app.keyID = previous, previousID }
+	app.renew(t)
 	if err := attestEcho(t, relayClient(t, node.port, leaf, app, ""), "bank-inside"); err != nil {
 		t.Fatal(err)
 	}

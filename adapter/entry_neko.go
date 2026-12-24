@@ -16,6 +16,8 @@ type EntryOutbound interface {
 	EntryReady(ctx context.Context) error
 	// EntryProven: EntryReady would be nil at once.
 	EntryProven() bool
+	// EntryUDPProven: the same of the connection that the UDP goes over, one of its own.
+	EntryUDPProven() bool
 	// EntryHeard: something of a flow has come from the server since then, its bytes or the answer to its opening.
 	EntryHeard(since time.Time) bool
 	// EntryAlive asks the server for an answer: an error where nothing at all comes while ctx lasts. A flow that waits

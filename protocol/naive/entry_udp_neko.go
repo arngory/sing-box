@@ -27,6 +27,8 @@ var (
 	entryUDPReady = 6 * time.Second
 	// entryUDPAnswer bounds the wait for the entry's answer to a request, which it gives before any datagram
 	entryUDPAnswer = 4 * time.Second
+	// entryUDPSilence: how long nothing has come to a connection's sockets where it is held for dead at an error
+	entryUDPSilence = 3 * time.Second
 )
 
 type entryUDP struct {
@@ -157,7 +159,15 @@ func (u *entryUDP) disconnectLocked() {
 func (u *entryUDP) listenPacket(ctx context.Context, set string) (net.PacketConn, error) {
 	for again := true; ; again = false {
 		asked := time.Now()
-		silent := func() bool { return !time.Unix(0, u.heard.Load()).After(asked) }
+		// nothing came while this one waited. An error that comes at once says little of the connection by itself, the
+		// other sockets may live on it: then nothing for a while before it either
+		silent := func(err error) bool {
+			since := asked
+			if !errors.Is(err, context.DeadlineExceeded) {
+				since = asked.Add(-entryUDPSilence)
+			}
+			return !time.Unix(0, u.heard.Load()).After(since)
+		}
 		var generation uint64
 		if u.attest != nil {
 			generation = u.attest.current()
@@ -166,9 +176,14 @@ func (u *entryUDP) listenPacket(ctx context.Context, set string) (net.PacketConn
 			cancel()
 			if err != nil {
 				var refusal adapter.EntryRefusal
-				if again && ctx.Err() == nil && !errors.As(err, &refusal) && u.wasUsed() && silent() && u.attest.unanswered() {
-					u.disconnect(ctx, generation, err)
-					continue
+				if again && ctx.Err() == nil && !errors.As(err, &refusal) && u.wasUsed() && u.attest.unanswered() {
+					if silent(err) {
+						u.disconnect(ctx, generation, err)
+						continue
+					}
+					if !errors.Is(err, context.DeadlineExceeded) {
+						continue
+					}
 				}
 				return nil, E.Cause(err, "the relay's entry, UDP")
 			}
@@ -192,9 +207,16 @@ func (u *entryUDP) listenPacket(ctx context.Context, set string) (net.PacketConn
 				u.attest.app.AttestRefused(u.outbound, refusal.value, true)
 			}
 		case errors.As(err, &refused) || errors.As(err, &answered):
-		case again && silent():
+		case again && silent(err):
 			// no answer, and nothing for the other sockets either
 			u.disconnect(ctx, generation, err)
+			continue
+		case again && !errors.Is(err, context.DeadlineExceeded):
+			// it broke at once, a moment after the others were served: the next request goes over whatever connection
+			// there is now, on a proof made there
+			if u.attest != nil {
+				u.attest.forgetOf(generation)
+			}
 			continue
 		}
 		return nil, err
