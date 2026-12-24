@@ -47,6 +47,9 @@ type attestApp struct {
 	access   sync.Mutex
 	refused  []string
 	register int
+	// delay: how long a signature takes; onRegister: hears of an unknown key before the next signature
+	delay      time.Duration
+	onRegister func()
 }
 
 func newAttestApp(t *testing.T) *attestApp {
@@ -67,9 +70,13 @@ func (a *attestApp) AttestSign(nodeID string, message []byte) ([]byte, []byte, e
 	if nodeID != attestTestNode {
 		return nil, nil, errors.New("no key for this node")
 	}
+	time.Sleep(a.delay)
+	a.access.Lock()
+	key, keyID := a.key, a.keyID
+	a.access.Unlock()
 	sum := sha256.Sum256(message)
-	signature, err := ecdsa.SignASN1(rand.Reader, a.key, sum[:])
-	return a.keyID, signature, err
+	signature, err := ecdsa.SignASN1(rand.Reader, key, sum[:])
+	return keyID, signature, err
 }
 
 func (a *attestApp) AttestRefused(outbound string, refused string, udp bool) {
@@ -81,6 +88,9 @@ func (a *attestApp) AttestRefused(outbound string, refused string, udp bool) {
 func (a *attestApp) AttestRegister(nodeID string) {
 	a.access.Lock()
 	a.register++
+	if a.onRegister != nil {
+		a.onRegister()
+	}
 	a.access.Unlock()
 }
 

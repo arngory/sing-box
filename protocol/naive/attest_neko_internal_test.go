@@ -200,6 +200,13 @@ func TestNekoAttestChannel(t *testing.T) {
 	}
 }
 
+// NekoSetAttestTimes sets how long a proof holds and how often it is repeated, for the tests outside the package.
+func NekoSetAttestTimes(hold, repeat time.Duration) (restore func()) {
+	oldHold, oldRepeat := attestHold, attestRepeat
+	attestHold, attestRepeat = hold, repeat
+	return func() { attestHold, attestRepeat = oldHold, oldRepeat }
+}
+
 // NekoSetAwaitLimit sets how long a dial waits for the server's answer, for the tests outside the package.
 func NekoSetAwaitLimit(limit time.Duration) (restore func()) {
 	old := awaitLimit

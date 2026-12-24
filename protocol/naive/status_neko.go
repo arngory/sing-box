@@ -71,6 +71,13 @@ func (e *answeredError) EntryAnswered() {}
 
 func (e *answeredError) Unwrap() error { return e.error }
 
+// refusedError is the server's own refusal of the device, by another status than app-attest's (adapter.EntryRefusal)
+type refusedError struct{ error }
+
+func (e *refusedError) EntryRefused() bool { return true }
+
+func (e *refusedError) Unwrap() error { return e.error }
+
 // attestReported: the refusals the app hears of; policy is a rule's, and the app does nothing on it
 func attestReported(value string) bool {
 	return value == refusedAttest || value == refusedAttestRequired
@@ -149,6 +156,8 @@ func (c *statusConn) refusal(headers map[string]string) error {
 		c.logger.WarnContext(c.ctx, "handshake failed: ", err)
 		if status == "429" {
 			err = &answeredError{err}
+		} else {
+			err = &refusedError{err}
 		}
 	}
 	c.refused.Store(&statusError{err})

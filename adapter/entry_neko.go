@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // A relay's own entry (raycontrol relay-entry-v1 §14) and the outbound that goes over from it to the node (neko,
@@ -13,9 +14,17 @@ type EntryOutbound interface {
 	Outbound
 	// EntryReady is nil where the server answers and holds the device for proven, or asks for no proof.
 	EntryReady(ctx context.Context) error
+	// EntryProven: EntryReady would be nil at once.
+	EntryProven() bool
+	// EntryAlive is nil where the server has answered anything since the time given, or answers now: a flow that waits
+	// then waits for its destination, not for a connection that is dead.
+	EntryAlive(ctx context.Context, since time.Time) error
+	// EntryReset closes the outbound's connections: the next flow makes a new one.
+	EntryReset()
 }
 
-// EntryRefusal is a dial's error that is the server's own refusal of the flow. whole: of this device, not of the
+// EntryRefusal is an error of a dial or of EntryReady after the server's own answer: it is there, and does not take the
+// flow. whole: of this device, not of the
 // flow's destination, so that the next flow would be refused too.
 type EntryRefusal interface {
 	error

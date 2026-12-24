@@ -124,6 +124,9 @@ func attestFrame(keyID []byte, signature []byte) ([]byte, error) {
 // attestStatusError is a status byte of the node other than 0x00 (§4.2).
 type attestStatusError byte
 
+// EntryRefused: of the phone, not of a destination (adapter.EntryRefusal)
+func (e attestStatusError) EntryRefused() bool { return true }
+
 func (e attestStatusError) Error() string {
 	switch e {
 	case 0x01:
@@ -206,6 +209,8 @@ type attester struct {
 	// exact: the server's certificates are the subscription's own list (a relay's entry)
 	exact bool
 	wake  chan struct{}
+	// attestHold and attestRepeat
+	hold, repeat time.Duration
 
 	access sync.Mutex
 	// until is on the wall clock: the monotonic one stands still while the device sleeps (§4.1)
@@ -213,6 +218,8 @@ type attester struct {
 	// generation goes up with forget: a proof that began before it says nothing of the connections after
 	generation uint64
 	flight     *attestFlight
+	// heard: when the server last answered a proof stream or a flow with a tag
+	heard time.Time
 	// started: when the last proof began, so that refusals of flows do not start one proof each; failed: when the
 	// last one failed. deferred: a proof is set for the end of the gap
 	started  time.Time
@@ -232,8 +239,10 @@ type attester struct {
 
 type attestFlight struct {
 	generation uint64
-	done       chan struct{}
-	err        error
+	// answered: the server has given its nonce, so its connection is alive
+	answered chan struct{}
+	done     chan struct{}
+	err      error
 }
 
 func newAttester(ctx context.Context, logger logger.ContextLogger, outbound string, options *option.NaiveAttestOptions, binding [sha256.Size]byte, exact bool, app adapter.NikoAttest) (*attester, error) {
@@ -255,6 +264,8 @@ func newAttester(ctx context.Context, logger logger.ContextLogger, outbound stri
 		untagged:     options.UnattestedDeny,
 		exact:        exact,
 		wake:         make(chan struct{}, 1),
+		hold:         attestHold,
+		repeat:       attestRepeat,
 	}, nil
 }
 
@@ -382,14 +393,14 @@ func (a *attester) loop() {
 		case <-timer.C:
 		}
 		if a.idle != nil && a.idle() {
-			next = attestRepeat
+			next = a.repeat
 			continue
 		}
 		if err := a.prove(a.ctx); err != nil {
 			a.logger.Debug("attest: ", err)
 			next = attestRetry
 		} else {
-			next = attestRepeat
+			next = a.repeat
 		}
 	}
 }
@@ -401,49 +412,7 @@ func (a *attester) prove(ctx context.Context) error {
 	wait := time.NewTimer(attestWait)
 	defer wait.Stop()
 	for {
-		a.access.Lock()
-		flight := a.flight
-		stale := flight != nil && flight.generation != a.generation
-		if flight == nil {
-			flight = &attestFlight{generation: a.generation, done: make(chan struct{})}
-			a.flight = flight
-			a.started = time.Now()
-			go func() {
-				proveCtx, cancel := context.WithTimeout(a.ctx, attestWait)
-				result := make(chan error, 1)
-				a.access.Lock()
-				signing := a.signing
-				a.signing = true
-				a.access.Unlock()
-				if signing {
-					result <- E.New("attest: the last proof's signature has not come back")
-				} else {
-					go func() {
-						err := a.proveOnce(proveCtx, flight.generation)
-						a.access.Lock()
-						a.signing = false
-						a.access.Unlock()
-						result <- err
-					}()
-				}
-				select {
-				case flight.err = <-result:
-				case <-proveCtx.Done():
-					// the app's signature has no time limit of its own: a proof that hangs there is let go, and its
-					// late end proves nothing (proveOnce checks its context)
-					flight.err = E.Cause(proveCtx.Err(), "attest: the proof")
-				}
-				cancel()
-				a.access.Lock()
-				a.flight = nil
-				if flight.err != nil {
-					a.failed = time.Now()
-				}
-				a.access.Unlock()
-				close(flight.done)
-			}()
-		}
-		a.access.Unlock()
+		flight, stale := a.join()
 		select {
 		case <-flight.done:
 			if stale {
@@ -467,10 +436,104 @@ func (a *attester) prove(ctx context.Context) error {
 	}
 }
 
-func (a *attester) proveOnce(ctx context.Context, generation uint64) error {
+// join is the proof under way, or a new one; stale: it began before the last forget.
+func (a *attester) join() (flight *attestFlight, stale bool) {
+	a.access.Lock()
+	defer a.access.Unlock()
+	if a.flight != nil {
+		return a.flight, a.flight.generation != a.generation
+	}
+	flight = &attestFlight{generation: a.generation, answered: make(chan struct{}), done: make(chan struct{})}
+	a.flight = flight
+	a.started = time.Now()
+	go a.fly(flight)
+	return flight, false
+}
+
+func (a *attester) fly(flight *attestFlight) {
+	proveCtx, cancel := context.WithTimeout(a.ctx, attestWait)
+	defer cancel()
+	result := make(chan error, 1)
+	a.access.Lock()
+	signing := a.signing
+	a.signing = true
+	a.access.Unlock()
+	if signing {
+		result <- E.New("attest: the last proof's signature has not come back")
+	} else {
+		go func() {
+			keyID, err := a.proveOnce(proveCtx, flight, nil)
+			if a.exact && err == attestStatusError(0x01) {
+				// a relay may not know the phone's new key yet: once more with the one before it, which the app signs
+				// with after its word of this answer (app-attest-v1 §3.3, §4.2)
+				_, err = a.proveOnce(proveCtx, flight, keyID)
+			}
+			a.access.Lock()
+			a.signing = false
+			a.access.Unlock()
+			result <- err
+		}()
+	}
+	select {
+	case flight.err = <-result:
+	case <-proveCtx.Done():
+		// the app's signature has no time limit of its own: a proof that hangs there is let go, and its late end
+		// proves nothing (proveOnce checks its context)
+		flight.err = E.Cause(proveCtx.Err(), "attest: the proof")
+	}
+	a.access.Lock()
+	a.flight = nil
+	if flight.err != nil {
+		a.failed = time.Now()
+	}
+	a.access.Unlock()
+	close(flight.done)
+}
+
+// answers notes that the server has answered; flight: the proof it answered, nil for a flow
+func (a *attester) answers(flight *attestFlight) {
+	a.access.Lock()
+	defer a.access.Unlock()
+	a.heard = time.Now()
+	if flight != nil {
+		select {
+		case <-flight.answered:
+		default:
+			close(flight.answered)
+		}
+	}
+}
+
+// alive asks the server for a proof's nonce unless it has answered since: nil once it does (adapter.EntryOutbound)
+func (a *attester) alive(ctx context.Context, since time.Time) error {
+	heard := func() bool {
+		a.access.Lock()
+		defer a.access.Unlock()
+		return a.heard.After(since)
+	}
+	if heard() {
+		return nil
+	}
+	flight, _ := a.join()
+	select {
+	case <-flight.answered:
+		return nil
+	case <-flight.done:
+		if flight.err == nil || heard() {
+			return nil
+		}
+		return flight.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// proveOnce opens a proof stream and proves the phone in it. refused: the key the server has just not known, which is
+// not sent again. Returns the key the phone signed with.
+func (a *attester) proveOnce(ctx context.Context, flight *attestFlight, refused []byte) ([]byte, error) {
 	conn, err := a.dial(adapter.ContextWithKeepSession(ctx))
 	if err != nil {
-		return E.Cause(err, "attest: open the proof stream")
+		return nil, E.Cause(err, "attest: open the proof stream")
 	}
 	defer conn.Close()
 	// the stream goes with the proof's time, though the app's signature may hang
@@ -478,36 +541,41 @@ func (a *attester) proveOnce(ctx context.Context, generation uint64) error {
 	defer stop()
 	stream, isStream := upstreamOf[*cronet.BidirectionalConn](conn)
 	if !isStream {
-		return E.New("attest: no stream under the connection")
+		return nil, E.New("attest: no stream under the connection")
 	}
 	headers, err := stream.WaitForHeadersContext(ctx)
 	if err != nil {
-		return E.Cause(err, "attest: no answer to the proof stream")
+		return nil, E.Cause(err, "attest: no answer to the proof stream")
 	}
+	a.answers(flight)
 	if status := headers[":status"]; status != "200" {
-		return E.New("attest: the node answered ", status, " to the proof stream")
+		return nil, &refusedError{E.New("attest: the node answered ", status, " to the proof stream")}
 	}
 	nonce, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(strings.TrimSpace(headerValue(headers, attestNonceHeader)), "="))
 	if err != nil || len(nonce) != attestNonceSize {
-		return E.New("attest: no nonce of 32 bytes in the answer")
+		return nil, &refusedError{E.New("attest: no nonce of 32 bytes in the answer")}
 	}
 	keyID, signature, err := a.app.AttestSign(a.nodeIDHex, attestMessage(nonce, a.nodeID, a.binding))
 	if err != nil {
-		return E.Cause(err, "attest: sign")
+		return nil, &refusedError{E.Cause(err, "attest: sign")}
+	}
+	if refused != nil && bytes.Equal(keyID, refused) {
+		// no key before this one
+		return keyID, attestStatusError(0x01)
 	}
 	frame, err := attestFrame(keyID, signature)
 	if err != nil {
-		return err
+		return nil, &refusedError{err}
 	}
 	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
 		conn.SetDeadline(deadline)
 	}
 	if _, err = conn.Write(frame); err != nil {
-		return E.Cause(err, "attest: write the frame")
+		return nil, E.Cause(err, "attest: write the frame")
 	}
 	var status [1]byte
 	if _, err = io.ReadFull(conn, status[:]); err != nil {
-		return E.Cause(err, "attest: read the status")
+		return nil, E.Cause(err, "attest: read the status")
 	}
 	if status[0] != 0x00 {
 		if status[0] == 0x01 || status[0] == 0x03 {
@@ -519,14 +587,14 @@ func (a *attester) proveOnce(ctx context.Context, generation uint64) error {
 			// (relay-entry-v1 §13), and the app fetches it on this word, at most once an hour
 			a.app.AttestRefused(a.outbound, refusedAttest, false)
 		}
-		return attestStatusError(status[0])
+		return keyID, attestStatusError(status[0])
 	}
 	a.access.Lock()
-	if a.generation == generation && ctx.Err() == nil {
-		a.until = time.Now().Round(0).Add(attestHold)
+	if a.generation == flight.generation && ctx.Err() == nil {
+		a.until = time.Now().Round(0).Add(a.hold)
 	}
 	a.access.Unlock()
-	return nil
+	return keyID, nil
 }
 
 // streamHeader is what a flow of the set carries (§5)
@@ -545,6 +613,22 @@ func (h *Outbound) EntryReady(ctx context.Context) error {
 		return nil
 	}
 	return h.attest.prove(ctx)
+}
+
+func (h *Outbound) EntryProven() bool {
+	return h.attest == nil || h.attest.attested()
+}
+
+// EntryAlive: without app-attest nothing is asked, a flow's own wait says it
+func (h *Outbound) EntryAlive(ctx context.Context, since time.Time) error {
+	if h.attest == nil {
+		return nil
+	}
+	return h.attest.alive(ctx, since)
+}
+
+func (h *Outbound) EntryReset() {
+	h.closeAllConnections()
 }
 
 // dialTagged opens a flow of an app set (§5): with its tag in an attested connection, handed over only after the
@@ -570,6 +654,9 @@ func (h *Outbound) dialTagged(ctx context.Context, destination M.Socksaddr, set 
 		}
 		checked := &statusConn{Conn: conn, ctx: ctx, logger: h.logger, headers: stream.WaitForHeadersContext, ack: h.awaitDial, mustAnswer: true}
 		err = checked.await(ctx)
+		if err == nil || checked.checked.Load() {
+			h.attest.answers(nil)
+		}
 		if err == nil {
 			return checked, nil
 		}

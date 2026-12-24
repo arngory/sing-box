@@ -5,8 +5,10 @@ package naive_test
 import (
 	"context"
 	"crypto/sha256"
+	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -25,6 +27,12 @@ import (
 
 // relayClient: a niko-relay outbound over a naive one to the entry; its fallback, where asked for, is direct
 func relayClient(t *testing.T, port uint16, certificate []byte, app *attestApp, fallback string) adapter.Outbound {
+	t.Helper()
+	_, outbound := relayBox(t, port, certificate, app, fallback)
+	return outbound
+}
+
+func relayBox(t *testing.T, port uint16, certificate []byte, app *attestApp, fallback string) (*box.Box, adapter.Outbound) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(include.Context(context.Background()))
 	t.Cleanup(cancel)
@@ -53,7 +61,7 @@ func relayClient(t *testing.T, port uint16, certificate []byte, app *attestApp, 
 		t.Fatal(err)
 	}
 	outbound, _ := instance.Outbound().Outbound("relay")
-	return outbound
+	return instance, outbound
 }
 
 func relayEntry(t *testing.T) (*attestNode, *attestApp, []byte) {
@@ -257,5 +265,191 @@ func TestNekoRelayOldCertificates(t *testing.T) {
 	}
 	if pinned.proofs.Load() == 0 || len(other.heard()) > 0 {
 		t.Fatal("proofs ", pinned.proofs.Load(), ", the app heard ", other.heard())
+	}
+}
+
+// relayHeld opens a flow through the relay and keeps it
+func relayHeld(t *testing.T, outbound adapter.Outbound) net.Conn {
+	t.Helper()
+	echo := nekoStartEcho(t)
+	conn, err := outbound.DialContext(adapter.WithContext(context.Background(), &adapter.InboundContext{Destination: echo, NikoAppSet: "bank-inside"}), "tcp", echo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func relayEchoes(t *testing.T, conn net.Conn) {
+	t.Helper()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(conn, make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The entry's connection dies without a word (a NAT that forgot it): the flow goes to the entry on a new one, within a
+// few seconds, and the next at once. Nothing goes over to the node.
+func TestNekoRelayDeadConnection(t *testing.T) {
+	node, app, leaf := relayEntry(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	var dead atomic.Bool
+	go func() {
+		for first := true; ; first = false {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			server, dialErr := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(node.port))))
+			if dialErr != nil {
+				conn.Close()
+				return
+			}
+			pipe := func(to, from net.Conn, dies bool) {
+				defer to.Close()
+				buffer := make([]byte, 32<<10)
+				for {
+					n, readErr := from.Read(buffer)
+					if n > 0 && !(dies && dead.Load()) {
+						_, _ = to.Write(buffer[:n])
+					}
+					if readErr != nil {
+						return
+					}
+				}
+			}
+			go pipe(server, conn, first)
+			go pipe(conn, server, first)
+		}
+	}()
+	outbound := relayClient(t, uint16(listener.Addr().(*net.TCPAddr).Port), leaf, app, "")
+	relayEchoes(t, relayHeld(t, outbound))
+	dead.Store(true)
+	for i, limit := range []time.Duration{9 * time.Second, time.Second} {
+		started := time.Now()
+		if err = attestEcho(t, outbound, "bank-inside"); err != nil || time.Since(started) > limit {
+			t.Fatalf("flow %d after %s: %v", i, time.Since(started), err)
+		}
+	}
+}
+
+// A destination that is slow to answer is waited for: the connection is alive, and stays.
+func TestNekoRelaySlowDestination(t *testing.T) {
+	node, app, leaf := relayEntry(t)
+	node.answer = func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(7 * time.Second)
+		relayAnswer(504, "", "")(w, r)
+	}
+	outbound := relayClient(t, node.port, leaf, app, "")
+	// the first flow proves the phone and its answer comes late; the second waits on a connection long proven
+	for range 2 {
+		started := time.Now()
+		err := attestEcho(t, outbound, "bank-inside")
+		if err == nil || !adapter.IsEntryAnswer(err) || time.Since(started) < 6*time.Second {
+			t.Fatalf("after %s: %v", time.Since(started), err)
+		}
+	}
+	if node.flows.Load() != 2 {
+		t.Fatal("flows asked of the entry: ", node.flows.Load())
+	}
+}
+
+// A new network cuts a flow that waits for the entry: it goes to the entry again, not over to the node.
+func TestNekoRelayNetworkChange(t *testing.T) {
+	node, app, leaf := relayEntry(t)
+	var held atomic.Bool
+	held.Store(true)
+	node.answer = func(w http.ResponseWriter, r *http.Request) {
+		if held.Load() {
+			<-r.Context().Done()
+			return
+		}
+		relayAnswer(504, "", "")(w, r)
+	}
+	instance, outbound := relayBox(t, node.port, leaf, app, "node")
+	done := make(chan error, 1)
+	go func() { done <- attestEcho(t, outbound, "bank-inside") }()
+	for node.flows.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	held.Store(false)
+	for _, each := range instance.Outbound().Outbounds() {
+		if listener, listens := each.(adapter.InterfaceUpdateListener); listens {
+			listener.InterfaceUpdated(context.Background())
+		}
+	}
+	if err := <-done; err == nil || !adapter.IsEntryAnswer(err) || node.flows.Load() != 2 {
+		t.Fatalf("the entry was asked %d times: %v", node.flows.Load(), err)
+	}
+}
+
+// A phone that signs later than a flow waits: the flows after its proof go to the entry.
+func TestNekoRelayLateProof(t *testing.T) {
+	node, app, leaf := relayEntry(t)
+	app.delay = 7 * time.Second
+	outbound := relayClient(t, node.port, leaf, app, "node")
+	started := time.Now()
+	if err := attestEcho(t, outbound, "bank-inside"); err != nil || time.Since(started) > 7*time.Second || node.flows.Load() != 0 {
+		t.Fatalf("the first after %s, %d flows at the entry: %v", time.Since(started), node.flows.Load(), err)
+	}
+	for node.proofs.Load() == 0 && time.Since(started) < 12*time.Second {
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := attestEcho(t, outbound, "bank-inside"); err != nil || node.flows.Load() != 1 {
+		t.Fatalf("after the proof, %d flows at the entry: %v", node.flows.Load(), err)
+	}
+}
+
+// The entry closes a connection whose last proof is 9 minutes old: an open flow keeps the proof going, and with no
+// flow there is none.
+func TestNekoRelayHeldFlow(t *testing.T) {
+	// put back after the box is closed
+	t.Cleanup(naive.NekoSetAttestTimes(3*time.Second, time.Second))
+	node, app, leaf := relayEntry(t)
+	outbound := relayClient(t, node.port, leaf, app, "")
+	held := relayHeld(t, outbound)
+	time.Sleep(5 * time.Second)
+	relayEchoes(t, held)
+	if proofs := node.proofs.Load(); proofs < 4 {
+		t.Fatal("proofs under an open flow: ", proofs)
+	}
+	held.Close()
+	time.Sleep(500 * time.Millisecond)
+	before := node.proofs.Load()
+	time.Sleep(3 * time.Second)
+	if node.proofs.Load() != before {
+		t.Fatal("proofs with no flow open")
+	}
+}
+
+// A relay that does not know the phone's new key yet is asked once more with the one before it.
+func TestNekoRelayPreviousKey(t *testing.T) {
+	node, app, leaf := relayEntry(t)
+	previous, previousID := app.key, app.keyID
+	fresh := newAttestApp(t)
+	app.key, app.keyID = fresh.key, fresh.keyID
+	app.onRegister = func() { app.key, app.keyID = previous, previousID }
+	if err := attestEcho(t, relayClient(t, node.port, leaf, app, ""), "bank-inside"); err != nil {
+		t.Fatal(err)
+	}
+	if node.proofs.Load() != 2 || app.register != 1 {
+		t.Fatal("proofs ", node.proofs.Load(), ", registrations asked ", app.register)
+	}
+
+	node, app, leaf = relayEntry(t)
+	node.unknown = true
+	if err := attestEcho(t, relayClient(t, node.port, leaf, app, ""), "bank-inside"); err == nil {
+		t.Fatal("an unknown key taken")
+	}
+	if node.proofs.Load() != 1 {
+		t.Fatal("the same key was sent again: ", node.proofs.Load())
 	}
 }

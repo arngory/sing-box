@@ -13,6 +13,7 @@ type NikoAttest interface {
 	// outbound, udp for a connect-udp. Called on the dial's goroutine: it must not block.
 	AttestRefused(outbound string, refused string, udp bool)
 	// AttestRegister: the exit does not know the key (status 0x01), or its verdict no longer fits the node's settings
-	// (0x03): the app registers at the node nodeID again. It must not block.
+	// (0x03): the app registers at the node nodeID again. It must not block. For a relay's entry the core asks for one more
+	// signature right after it: with the key before this one, where the app still has it.
 	AttestRegister(nodeID string)
 }

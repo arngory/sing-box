@@ -424,7 +424,9 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}, func() bool {
 			h.streamAccess.Lock()
 			defer h.streamAccess.Unlock()
-			return !h.keepKnown || h.closeIdle
+			// a relay's entry closes a session's connections 9 minutes after its last proof (relay-entry-v1 §9.3):
+			// its open flows keep the proof going, though nothing names the outbound
+			return !h.keepKnown || h.closeIdle && !(h.attest.exact && h.streams > 0)
 		})
 		scope.Add(h.attest.Close)
 	}
