@@ -59,6 +59,11 @@ type NaiveOutboundOptions struct {
 	// profile's own pins (kind 1) or its one own certificate (kind 2, then checked exactly); a profile with neither
 	// stays unattested. insecure_concurrency is taken as 1: a proof holds for one pool of connections
 	Attest *NaiveAttestOptions `json:"attest,omitempty"`
+	// neko: the only certificates the server may show, each a leaf's DER, compared byte for byte (raycontrol
+	// relay-entry-v1 §4.2: a relay's own entry, reached by address, its current certificate and the next). Names,
+	// chains, dates and the lists of roots do not count. Not together with tls.certificate or
+	// tls.certificate_public_key_sha256. With attest the binding is of all of them (kind 2)
+	ExactCertificates badoption.Listable[[]byte] `json:"exact_certificates,omitempty"`
 }
 
 type NaiveAttestOptions struct {

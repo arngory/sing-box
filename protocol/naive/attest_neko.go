@@ -147,7 +147,16 @@ var errAttestRootPin = E.New("attest: a pin of the profile is a root's key, it b
 // attestChannel works out the binding of a profile (§4.2): its own pins (kind 1); else its one own certificate, a
 // leaf (kind 2), which the client must then check exactly. exact is that certificate's DER, nil for kind 1. ok is
 // false for a profile with neither, or with a pin that is a root's key (errAttestRootPin): app-attest is off for it.
-func attestChannel(options option.NaiveOutboundOptions, roots string, rootKeys [][]byte) (binding [sha256.Size]byte, exact []byte, ok bool, err error) {
+func attestChannel(options option.NaiveOutboundOptions, roots string, rootKeys [][]byte) (binding [sha256.Size]byte, exact [][]byte, ok bool, err error) {
+	if len(options.ExactCertificates) > 0 {
+		sums := make([][]byte, 0, len(options.ExactCertificates))
+		for _, certificate := range options.ExactCertificates {
+			sum := sha256.Sum256(certificate)
+			sums = append(sums, sum[:])
+		}
+		binding, err = attestBinding(2, sums)
+		return binding, options.ExactCertificates, err == nil, err
+	}
 	pins := [][]byte(options.TLS.CertificatePublicKeySHA256)
 	for _, pin := range pins {
 		if slices.ContainsFunc(rootKeys, func(key []byte) bool { return bytes.Equal(key, pin) }) {
@@ -175,7 +184,7 @@ func attestChannel(options option.NaiveOutboundOptions, roots string, rootKeys [
 	}
 	sum := sha256.Sum256(block.Bytes)
 	binding, err = attestBinding(2, [][]byte{sum[:]})
-	return binding, block.Bytes, err == nil, err
+	return binding, [][]byte{block.Bytes}, err == nil, err
 }
 
 // attester proves the outbound's connections. Cronet shows no connection's bounds (§4.1), so the proof is the

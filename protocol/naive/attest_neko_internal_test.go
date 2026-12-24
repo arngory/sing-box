@@ -172,12 +172,24 @@ func TestNekoAttestChannel(t *testing.T) {
 	// kind 2: one own leaf, checked exactly
 	leafPEM, leafDER := testCertificatePEM(t, false)
 	binding, exact, bound, err = attestChannel(attestProfile(), leafPEM, nil)
-	if err != nil || !bound || !bytes.Equal(exact, leafDER) {
+	if err != nil || !bound || len(exact) != 1 || !bytes.Equal(exact[0], leafDER) {
 		t.Fatalf("own leaf: bound %t, %v", bound, err)
 	}
 	sum := sha256.Sum256(leafDER)
 	if want, _ := attestBinding(2, [][]byte{sum[:]}); binding != want {
 		t.Fatal("kind 2 is not the leaf's SHA-256")
+	}
+	// a relay's entry: all the certificates it may show, whatever their order
+	_, spareDER := testCertificatePEM(t, false)
+	spare := sha256.Sum256(spareDER)
+	want, _ := attestBinding(2, [][]byte{sum[:], spare[:]})
+	for _, certificates := range [][][]byte{{leafDER, spareDER}, {spareDER, leafDER}} {
+		options := attestProfile()
+		options.ExactCertificates = certificates
+		binding, exact, bound, err = attestChannel(options, "", nil)
+		if err != nil || !bound || binding != want || len(exact) != 2 {
+			t.Fatalf("exact certificates: bound %t, %d exact, %v", bound, len(exact), err)
+		}
 	}
 	// a CA's certificate, or two certificates: a list of roots, nothing binds
 	caPEM, _ := testCertificatePEM(t, true)

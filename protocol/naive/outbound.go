@@ -177,7 +177,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	// beside them would let any root of the list pass for the pinned leaf), its own certificate takes the place of
 	// every list and is in none, and Chromium pins a name, never an address
 	publicKeyPins := [][]byte(options.TLS.CertificatePublicKeySHA256)
-	if _, addressErr := netip.ParseAddr(serverName); len(publicKeyPins) == 0 && trustedRootCertificates == "" && addressErr != nil {
+	if _, addressErr := netip.ParseAddr(serverName); len(options.ExactCertificates) == 0 && len(publicKeyPins) == 0 && trustedRootCertificates == "" && addressErr != nil {
 		if store, isStore := service.FromContext[adapter.CertificateStore](ctx).(interface{ StoreKind() string }); isStore {
 			publicKeyPins = certificate.StorePublicKeyHashes(store.StoreKind(), libraryAnchors())
 			if len(publicKeyPins) > 0 {
@@ -245,7 +245,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	// neko: app-attest-v1, the proof's channel binding and the app that signs (attest_neko.go)
 	var attest *attester
-	var exactCertificates [][]byte
+	exactCertificates := [][]byte(options.ExactCertificates)
+	if len(exactCertificates) > 0 && (trustedRootCertificates != "" || len(publicKeyPins) > 0) {
+		return nil, E.New("exact_certificates replace the roots and the key pins: set one of them")
+	}
 	insecureConcurrency := options.InsecureConcurrency
 	if options.Attest != nil {
 		app := service.FromContext[adapter.NikoAttest](ctx)
@@ -268,8 +271,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 				return nil, err
 			}
 			if exact != nil {
-				// the own leaf checked exactly, not taken as a root (§4.2)
-				exactCertificates = [][]byte{exact}
+				// the own leaves checked exactly, not taken as roots (§4.2)
+				exactCertificates = exact
 				trustedRootCertificates = ""
 			}
 			if insecureConcurrency > 1 {
