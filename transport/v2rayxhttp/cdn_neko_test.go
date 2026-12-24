@@ -194,7 +194,7 @@ func newCDNClient(t *testing.T, addr string, shorter ...func(*cdnTimes)) *Client
 	}
 	client.cdn = &cdnPool{
 		client: client, times: cdnDefaultTimes, transport: &http2.Transport{DisableCompression: true}, posts: make(chan struct{}, cdnPosts),
-		connect: func(ctx context.Context) (net.Conn, net.Conn, error) {
+		connect: func(ctx context.Context, _ *atomic.Int64) (net.Conn, net.Conn, error) {
 			conn, dialErr := N.SystemDialer.DialContext(ctx, "tcp", client.serverAddr)
 			return conn, conn, dialErr
 		},
@@ -388,8 +388,7 @@ func TestNekoCDNPieceAgain(t *testing.T) {
 			panic(http.ErrAbortHandler)
 		}, false},
 		{"limit", func(_ *cdnNode, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(429) }, true},
-		{"busy", func(_ *cdnNode, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }, true},
-		{"over", func(_ *cdnNode, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(410) }, true},
+		{"busy", func(_ *cdnNode, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			node := newCDNNode(t)
@@ -632,5 +631,229 @@ func TestNekoCDNManySessions(t *testing.T) {
 	group.Wait()
 	if opened, probes := node.server.opened.Load(), node.probes.Load(); opened != 2 || probes != 2 {
 		t.Fatalf("%d connections, %d probes", opened, probes)
+	}
+}
+
+// The edge says goodbye (GOAWAY) after some requests: the sessions there are go on, their pieces and the new sessions on
+// another connection.
+func TestNekoCDNGoodbye(t *testing.T) {
+	node := newCDNNode(t)
+	node.piece = func(w http.ResponseWriter, _ *http.Request, n int32) bool {
+		if n == 2 {
+			w.Header().Set("Connection", "close") // Go's server sends GOAWAY for it
+		}
+		return false
+	}
+	client := newCDNClient(t, node.server.addr)
+	old := cdnDial(t, client)
+	for i := range 6 {
+		if err := cdnEchoes(old, 100<<10); err != nil {
+			t.Fatal("the old session: ", err)
+		}
+		if err := cdnEchoes(cdnDial(t, client), 100<<10); err != nil {
+			t.Fatal("new session ", i, ": ", err)
+		}
+	}
+	if opened := node.server.opened.Load(); opened != 2 {
+		t.Fatal("connections: ", opened)
+	}
+}
+
+// The node has written the stream's end and takes no more (410), while the CDN still brings the rest of the download.
+func TestNekoCDNTail(t *testing.T) {
+	const size = 3 << 20
+	node := newCDNNode(t)
+	gone := make(chan struct{})
+	var once sync.Once
+	node.download = func(w http.ResponseWriter, _ *http.Request) bool {
+		frame := append([]byte{0x40, 0}, make([]byte, 0x4000)...)
+		for sent := 0; sent < size; sent += 0x4000 {
+			if sent == size/2 {
+				<-gone
+				time.Sleep(200 * time.Millisecond)
+			}
+			_, _ = w.Write(frame)
+			w.(http.Flusher).Flush()
+		}
+		_, _ = w.Write([]byte{0xff, 0xff})
+		return true
+	}
+	node.piece = func(w http.ResponseWriter, _ *http.Request, _ int32) bool {
+		w.WriteHeader(http.StatusGone)
+		once.Do(func() { close(gone) })
+		return true
+	}
+	conn := cdnDial(t, newCDNClient(t, node.server.addr))
+	stop := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := conn.Write(make([]byte, 100)); err != nil {
+				stop <- err
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	got, err := io.Copy(io.Discard, conn)
+	if err != nil || got != size {
+		t.Fatalf("%d of %d bytes: %v", got, size, err)
+	}
+	select {
+	case err = <-stop:
+	case <-time.After(2 * time.Second):
+		t.Fatal("written on after the end")
+	}
+}
+
+// What was written goes out after Close for longer than linger, as long as it moves; what does not move ends.
+func TestNekoCDNSlowClose(t *testing.T) {
+	shorter := func(times *cdnTimes) { times.linger = 300 * time.Millisecond }
+	node := newCDNNode(t)
+	network := newCDNNetwork(t, node.server.addr, func(dst, src net.Conn, _ int32, down bool) {
+		if !down {
+			_ = src.(*net.TCPConn).SetReadBuffer(64 << 10)
+		}
+		buffer := make([]byte, 16<<10)
+		for {
+			n, err := src.Read(buffer)
+			if _, writeErr := dst.Write(buffer[:n]); err != nil || writeErr != nil {
+				return
+			}
+			if !down {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+	})
+	const size = 3 << 19
+	conn := cdnDial(t, newCDNClient(t, network.addr, shorter))
+	if _, err := conn.Write(make([]byte, size)); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	echo := node.session(conn.(*cdnConn).id)
+	for started := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+		echo.access.Lock()
+		pieces := echo.next
+		echo.access.Unlock()
+		if pieces == size/cdnPiece {
+			break
+		}
+		if time.Since(started) > 10*time.Second {
+			t.Fatalf("%d pieces after %s", pieces, time.Since(started))
+		}
+	}
+
+	held := newCDNNode(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	held.piece = func(http.ResponseWriter, *http.Request, int32) bool {
+		<-release
+		return true
+	}
+	client := newCDNClient(t, held.server.addr, shorter)
+	stuck := cdnDial(t, client)
+	_, _ = stuck.Write([]byte("x"))
+	time.Sleep(100 * time.Millisecond)
+	stuck.Close()
+	for started := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+		client.cdn.access.Lock()
+		sessions := client.cdn.links[0].count()
+		client.cdn.access.Unlock()
+		if sessions == 0 {
+			return
+		}
+		if time.Since(started) > 3*time.Second {
+			t.Fatal("a session that does not move stays")
+		}
+	}
+}
+
+// A quiet connection that answers late loses a new session, not the ones it has.
+func TestNekoCDNStall(t *testing.T) {
+	shorter := func(times *cdnTimes) {
+		times.quiet = 300 * time.Millisecond
+		times.silence = 500 * time.Millisecond
+		times.suspect = 200 * time.Millisecond
+	}
+	node := newCDNNode(t)
+	var stalled atomic.Bool
+	network := newCDNNetwork(t, node.server.addr, func(dst, src net.Conn, n int32, _ bool) {
+		buffer := make([]byte, 32<<10)
+		for {
+			read, err := src.Read(buffer)
+			for n == 1 && stalled.Load() {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if _, writeErr := dst.Write(buffer[:read]); err != nil || writeErr != nil {
+				return
+			}
+		}
+	})
+	client := newCDNClient(t, network.addr, shorter)
+	old := cdnDial(t, client)
+	if err := cdnEchoes(old, 1000); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(400 * time.Millisecond)
+	stalled.Store(true)
+	time.AfterFunc(1500*time.Millisecond, func() { stalled.Store(false) })
+	if err := cdnEchoes(cdnDial(t, client), 1000); err != nil || network.n.Load() != 2 {
+		t.Fatalf("the new session: %d connections, %v", network.n.Load(), err)
+	}
+	if err := cdnEchoes(old, 1000); err != nil {
+		t.Fatal("the old session: ", err)
+	}
+}
+
+// No network for a moment: the tries wait for it, and what failed does not hold for the next flows.
+func TestNekoCDNBlip(t *testing.T) {
+	node := newCDNNode(t)
+	client := newCDNClient(t, node.server.addr, func(times *cdnTimes) { times.tryAgain = 100 * time.Millisecond })
+	connect, tries := client.cdn.connect, atomic.Int32{}
+	var down atomic.Bool
+	client.cdn.connect = func(ctx context.Context, heard *atomic.Int64) (net.Conn, net.Conn, error) {
+		tries.Add(1)
+		if down.Load() {
+			return nil, nil, errors.New("network is unreachable")
+		}
+		return connect(ctx, heard)
+	}
+	down.Store(true)
+	time.AfterFunc(200*time.Millisecond, func() { down.Store(false) })
+	if err := cdnEchoes(cdnDial(t, client), 1000); err != nil || tries.Load() > 3 {
+		t.Fatalf("%d tries: %v", tries.Load(), err)
+	}
+	client.Close()
+	down.Store(true)
+	tries.Store(0)
+	if _, err := client.DialContext(context.Background()); err == nil || tries.Load() != cdnTries {
+		t.Fatalf("%d tries: %v", tries.Load(), err)
+	}
+	down.Store(false)
+	time.Sleep(client.cdn.times.closedFor)
+	if err := cdnEchoes(cdnDial(t, client), 1000); err != nil {
+		t.Fatal("after it: ", err)
+	}
+}
+
+// A connection that nobody waited for in the end is closed too.
+func TestNekoCDNUnused(t *testing.T) {
+	node := newCDNNode(t)
+	node.probe = func(http.ResponseWriter, int32) bool {
+		time.Sleep(300 * time.Millisecond)
+		return false
+	}
+	network := newCDNNetwork(t, node.server.addr, cdnPlain)
+	client := newCDNClient(t, network.addr, func(times *cdnTimes) { times.idle = 300 * time.Millisecond })
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := client.DialContext(ctx); err == nil {
+		t.Fatal("too soon")
+	}
+	time.Sleep(300 * time.Millisecond)
+	for started := time.Now(); network.open.Load() != 0; time.Sleep(20 * time.Millisecond) {
+		if time.Since(started) > 3*time.Second {
+			t.Fatal("the connection stays")
+		}
 	}
 }
