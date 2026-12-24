@@ -66,6 +66,10 @@ type Outbound struct {
 	keepKnown bool
 	// neko: when something of a flow last came from a relay's entry (EntryHeard), Unix ns
 	heard atomic.Int64
+	// neko: a relay's entry (exact_certificates): its connection outlives its last stream by entryLinger. linger is the
+	// timer that ends it, nil while none runs
+	entry  bool
+	linger *time.Timer
 	// neko: icmp-v1, nil without the icmp option
 	icmp *nikoicmp.Port
 	// neko: a TCP dial waits for the proxy's answer (the await_dial option)
@@ -351,6 +355,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		client:    client,
 		awaitDial: options.AwaitDial,
 		attest:    attest,
+		entry:     len(options.ExactCertificates) > 0,
 	}
 	if uotOptions.Enabled {
 		naiveOutbound.uotClient = &uot.Client{
@@ -415,6 +420,10 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		return err
 	}
 	scope.Add(h.client.Close)
+	if h.entry {
+		// before the client's own: the scope closes the last first
+		scope.Add(h.stopLinger)
+	}
 	if h.datagram != nil {
 		scope.Add(h.datagram.Close)
 	}
@@ -662,8 +671,49 @@ func (h *Outbound) releaseStream(keepSession bool) {
 	defer h.streamAccess.Unlock()
 	h.streams--
 	if h.closeIdle && !keepSession && h.streams == 0 {
+		if h.entry {
+			h.lingerLocked()
+			return
+		}
 		h.closeAllConnections()
 	}
+}
+
+// entryLinger: how long the connection to a relay's entry stays without a stream. Nothing names the entry, so it is not
+// kept as the node's connection is; closed at once, it would cost an app that opens its connections one after another a
+// new TLS handshake and a signature of the phone's key each time.
+var entryLinger = 30 * time.Second
+
+// lingerLocked ends the connections entryLinger from now unless a stream is open then
+func (h *Outbound) lingerLocked() {
+	if h.linger != nil {
+		h.linger.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(entryLinger, func() {
+		h.streamAccess.Lock()
+		defer h.streamAccess.Unlock()
+		// a later stream's timer, or the outbound's end, took this one's place
+		if h.linger != timer {
+			return
+		}
+		h.linger = nil
+		if h.closeIdle && h.streams == 0 {
+			h.closeAllConnections()
+		}
+	})
+	h.linger = timer
+}
+
+func (h *Outbound) stopLinger() error {
+	h.streamAccess.Lock()
+	defer h.streamAccess.Unlock()
+	h.entry = false
+	if h.linger != nil {
+		h.linger.Stop()
+		h.linger = nil
+	}
+	return nil
 }
 
 func (h *Outbound) Client() *cronet.NaiveClient {

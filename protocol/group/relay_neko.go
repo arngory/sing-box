@@ -43,6 +43,9 @@ var (
 // relayDownFor: an entry that did not take the device is not asked again for this long
 var relayDownFor = 30 * time.Second
 
+// relayUnknownFor: the same for an entry that does not know the phone's key yet (adapter.EntryUnknown)
+var relayUnknownFor = 5 * time.Second
+
 // Relay leads flows to a relay's own entry, and to the fallback where the entry does not take them: it is silent,
 // refuses TLS or the password, or answers 403 with Niko-Refused. The destination's own refusal is the flow's answer,
 // never a reason for another country. Nothing goes direct.
@@ -107,7 +110,7 @@ func (r *Relay) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
-// References leaves the entry out: it keeps no idle connection and proves on a flow's demand, not on the timer, for
+// References leaves the entry out: it keeps no idle connection for long (naive.entryLinger) and proves on a flow's demand, not on the timer, for
 // the few apps that use it.
 func (r *Relay) References() ([]string, []string) {
 	if r.fallbackTag == "" {
@@ -170,7 +173,11 @@ func (r *Relay) setDown(network uint64, unready bool, why error) bool {
 	if r.network != network {
 		return false
 	}
-	r.downUntil = time.Now().Round(0).Add(relayDownFor)
+	downFor := relayDownFor
+	if adapter.IsEntryUnknown(why) {
+		downFor = relayUnknownFor
+	}
+	r.downUntil = time.Now().Round(0).Add(downFor)
 	r.downWhy = why
 	r.downUnready = unready
 	return true

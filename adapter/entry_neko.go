@@ -33,6 +33,18 @@ type EntryRefusal interface {
 	EntryRefused() (whole bool)
 }
 
+// EntryUnknown is an error of EntryReady where the relay does not know the phone's key: it learns a new one from its node
+// some seconds after the registration, so it is worth asking again soon.
+type EntryUnknown interface {
+	error
+	EntryUnknown() bool
+}
+
+func IsEntryUnknown(err error) bool {
+	var unknown EntryUnknown
+	return errors.As(err, &unknown) && unknown.EntryUnknown()
+}
+
 // EntryAnswer is a dial's error that is the answer to the flow, the destination's (refused, unreachable, silent) or
 // the user's limit: another way to the destination is no answer to it.
 type EntryAnswer interface {

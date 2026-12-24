@@ -214,6 +214,13 @@ func NekoSetAwaitLimit(limit time.Duration) (restore func()) {
 	return func() { awaitLimit = old }
 }
 
+// NekoSetEntryLinger sets how long an entry's connection outlives its last stream, for the tests outside the package.
+func NekoSetEntryLinger(linger time.Duration) (restore func()) {
+	old := entryLinger
+	entryLinger = linger
+	return func() { entryLinger = old }
+}
+
 // NekoSetAttestRefusedGap sets how often refused flows may start a proof, for the tests outside the package.
 func NekoSetAttestRefusedGap(gap time.Duration) (restore func()) {
 	old := attestRefusedGap

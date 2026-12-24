@@ -320,6 +320,68 @@ func TestNekoRelayDeadConnection(t *testing.T) {
 	}
 }
 
+// A key the relay has not learnt from its node yet: the flow is refused, and the entry is asked again some seconds later.
+func TestNekoRelayLearnsKey(t *testing.T) {
+	node, app, leaf := relayEntry(t)
+	node.learning.Store(true)
+	outbound := relayClient(t, node.port, leaf, app, "")
+	if err := attestEcho(t, outbound, "bank-inside"); err == nil || !adapter.IsEntryUnknown(err) {
+		t.Fatalf("an unknown key: %v", err)
+	}
+	node.learning.Store(false)
+	started := time.Now()
+	for attestEcho(t, outbound, "bank-inside") != nil {
+		if time.Since(started) > 8*time.Second {
+			t.Fatal("the entry is not asked again soon")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if time.Since(started) < 3*time.Second {
+		t.Fatal("asked again at once: ", time.Since(started))
+	}
+}
+
+// Flows one after another share the entry's connection and its proof; without one for entryLinger it ends, and the next
+// flow opens another.
+func TestNekoRelayLinger(t *testing.T) {
+	defer naive.NekoSetEntryLinger(2 * time.Second)()
+	node, app, leaf := relayEntry(t)
+	var opened, open atomic.Int32
+	port := relayLink(t, node, func(to, from net.Conn, number int, down bool) {
+		if !down {
+			opened.Add(1)
+			open.Add(1)
+			defer open.Add(-1)
+		}
+		defer to.Close()
+		_, _ = io.Copy(to, from)
+	})
+	outbound := relayClient(t, port, leaf, app, "")
+	for range 3 {
+		if err := attestEcho(t, outbound, "bank-inside"); err != nil {
+			t.Fatal(err)
+		}
+		// under the linger, and together over it: each flow starts it anew
+		time.Sleep(900 * time.Millisecond)
+	}
+	proofs := node.proofs.Load()
+	if open.Load() == 0 || proofs != 1 {
+		t.Fatalf("%d connections open, %d proofs", open.Load(), proofs)
+	}
+	before := opened.Load()
+	for deadline := time.Now().Add(5 * time.Second); open.Load() != 0; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the entry's connection is kept without a flow")
+		}
+	}
+	if err := attestEcho(t, outbound, "bank-inside"); err != nil {
+		t.Fatal(err)
+	}
+	if opened.Load() == before || node.proofs.Load() != proofs+1 {
+		t.Fatalf("after the linger: %d connections, %d proofs", opened.Load(), node.proofs.Load())
+	}
+}
+
 // A destination that is slow to answer is waited for: the connection is alive, and stays.
 func TestNekoRelaySlowDestination(t *testing.T) {
 	node, app, leaf := relayEntry(t)

@@ -128,6 +128,9 @@ type attestStatusError byte
 // EntryRefused: of the phone, not of a destination (adapter.EntryRefusal)
 func (e attestStatusError) EntryRefused() bool { return true }
 
+// EntryUnknown: adapter.EntryUnknown
+func (e attestStatusError) EntryUnknown() bool { return e == 0x01 }
+
 func (e attestStatusError) Error() string {
 	switch e {
 	case 0x01:

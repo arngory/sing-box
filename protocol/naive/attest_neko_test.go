@@ -114,8 +114,10 @@ type attestNode struct {
 	strict  bool
 	// never: every proof answered 0x01, the key unknown
 	unknown bool
-	proofs  atomic.Int32
-	tags    sync.Map // tag -> count
+	// learning: the same while it is set
+	learning atomic.Bool
+	proofs   atomic.Int32
+	tags     sync.Map // tag -> count
 	// epoch: a proof holds for the epoch it was made in; a new one stands for the node's restart
 	epoch atomic.Int32
 	// flows: the CONNECTs but the proof's; answer, where set, answers them in the node's place
@@ -233,7 +235,7 @@ func (n *attestNode) prove(w http.ResponseWriter, r *http.Request, state *attest
 		return
 	}
 	n.proofs.Add(1)
-	if n.unknown || string(head[1:33]) != string(n.keyID) {
+	if n.unknown || n.learning.Load() || string(head[1:33]) != string(n.keyID) {
 		status(0x01)
 		return
 	}
