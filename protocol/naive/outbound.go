@@ -457,7 +457,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			h.logger.WarnContext(ctx, "naive: no stream under the connection, a refused CONNECT will read as its end")
 			return conn, nil
 		}
-		checked := &statusConn{Conn: conn, ctx: ctx, logger: h.logger, headers: stream.WaitForHeadersContext, ack: h.awaitDial}
+		checked := &statusConn{Conn: conn, ctx: ctx, logger: h.logger, headers: stream.WaitForHeadersContext, ack: h.awaitDial, mustAnswer: adapter.AnswerRequiredFromContext(ctx)}
 		if h.attest != nil {
 			checked.onRefused = func(value string) {
 				// the connection is not proven: prove it again, then tell the app (§7.3)
@@ -465,7 +465,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 				h.attest.app.AttestRefused(h.Tag(), value, false)
 			}
 		}
-		if h.awaitDial {
+		if h.awaitDial || checked.mustAnswer {
 			// the dial's outcome at the destination before the connection is handed out (neko)
 			if err = checked.await(ctx); err != nil {
 				conn.Close()

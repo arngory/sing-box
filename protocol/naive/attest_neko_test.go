@@ -104,6 +104,9 @@ type attestNode struct {
 	tags    sync.Map // tag -> count
 	// epoch: a proof holds for the epoch it was made in; a new one stands for the node's restart
 	epoch atomic.Int32
+	// flows: the CONNECTs but the proof's; answer, where set, answers them in the node's place
+	flows  atomic.Int32
+	answer func(w http.ResponseWriter, r *http.Request)
 }
 
 type attestConnKey struct{}
@@ -150,6 +153,11 @@ func (n *attestNode) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Host == "attest.niko.arpa:0" {
 		n.prove(w, r, state)
+		return
+	}
+	n.flows.Add(1)
+	if n.answer != nil {
+		n.answer(w, r)
 		return
 	}
 	state.access.Lock()

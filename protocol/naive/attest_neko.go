@@ -531,6 +531,14 @@ func (a *attester) streamHeader(set string) http.Header {
 	return header
 }
 
+// EntryReady: the server answers and holds the phone for proven (adapter.EntryOutbound)
+func (h *Outbound) EntryReady(ctx context.Context) error {
+	if h.attest == nil || h.attest.attested() {
+		return nil
+	}
+	return h.attest.prove(ctx)
+}
+
 // dialTagged opens a flow of an app set (§5): with its tag in an attested connection, handed over only after the
 // node's answer, so that a refusal comes before the app writes. attest-required: the connection is not proven (a new
 // one of Cronet's, or the proof's 9 minutes are over), so the outbound proves and repeats the flow once; a second

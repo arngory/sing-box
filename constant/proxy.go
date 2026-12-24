@@ -52,6 +52,8 @@ const (
 const (
 	TypeSelector = "selector"
 	TypeURLTest  = "urltest"
+	// neko: a relay's own entry with its fallback (protocol/group/relay_neko.go)
+	TypeNikoRelay = "niko-relay"
 )
 
 func ProxyDisplayName(proxyType string) string {
@@ -128,6 +130,8 @@ func ProxyDisplayName(proxyType string) string {
 		return "Selector"
 	case TypeURLTest:
 		return "URLTest"
+	case TypeNikoRelay:
+		return "Relay entry"
 	default:
 		return "Unknown"
 	}

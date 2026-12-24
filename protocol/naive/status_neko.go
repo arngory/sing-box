@@ -61,6 +61,16 @@ type attestRefusal struct{ value string }
 
 func (e *attestRefusal) Error() string { return "refused by the node: " + e.value }
 
+// EntryRefused: policy is of the destination, the others are of the device (adapter.EntryRefusal)
+func (e *attestRefusal) EntryRefused() bool { return attestReported(e.value) }
+
+// answeredError is the server's answer to the flow itself: the destination's refusal or silence, or the user's limit
+type answeredError struct{ error }
+
+func (e *answeredError) EntryAnswered() {}
+
+func (e *answeredError) Unwrap() error { return e.error }
+
 // attestReported: the refusals the app hears of; policy is a rule's, and the app does nothing on it
 func attestReported(value string) bool {
 	return value == refusedAttest || value == refusedAttestRequired
@@ -132,9 +142,14 @@ func (c *statusConn) refusal(headers map[string]string) error {
 			err = E.New("remote error: connect timed out")
 		}
 	}
-	if err == nil {
+	if err != nil {
+		err = &answeredError{err}
+	} else {
 		err = E.New("unexpected response status: ", status)
 		c.logger.WarnContext(c.ctx, "handshake failed: ", err)
+		if status == "429" {
+			err = &answeredError{err}
+		}
 	}
 	c.refused.Store(&statusError{err})
 	return err

@@ -200,6 +200,13 @@ func TestNekoAttestChannel(t *testing.T) {
 	}
 }
 
+// NekoSetAwaitLimit sets how long a dial waits for the server's answer, for the tests outside the package.
+func NekoSetAwaitLimit(limit time.Duration) (restore func()) {
+	old := awaitLimit
+	awaitLimit = limit
+	return func() { awaitLimit = old }
+}
+
 // NekoSetAttestRefusedGap sets how often refused flows may start a proof, for the tests outside the package.
 func NekoSetAttestRefusedGap(gap time.Duration) (restore func()) {
 	old := attestRefusedGap
