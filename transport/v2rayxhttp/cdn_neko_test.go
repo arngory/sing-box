@@ -971,3 +971,100 @@ func TestNekoCDNGoodbyeAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// cdnFill takes all of the places, as the uploads of others do.
+func cdnFill(places chan struct{}) (empty func()) {
+	for range cap(places) {
+		places <- struct{}{}
+	}
+	return func() {
+		for range cap(places) {
+			<-places
+		}
+	}
+}
+
+// A piece that waits for its place holds up the later ones of its session: the node would wait for it with them, and end
+// the session after a while.
+func TestNekoCDNInOrder(t *testing.T) {
+	node := newCDNNode(t)
+	client := newCDNClient(t, node.server.addr)
+	conn := cdnDial(t, client)
+	if err := cdnEchoes(conn, 100); err != nil {
+		t.Fatal(err)
+	}
+	empty := cdnFill(client.cdn.sending)
+	pieces := node.pieces.Load()
+	for _, size := range []int{60 << 10, 100, 100} {
+		if _, err := conn.Write(make([]byte, size)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if came := node.pieces.Load() - pieces; came != 0 {
+		t.Fatal("pieces that came before the first: ", came)
+	}
+	other := cdnDial(t, client)
+	if err := cdnEchoes(other, 100); err != nil {
+		t.Fatal("the first piece of another: ", err)
+	}
+	empty()
+	if _, err := io.ReadFull(conn, make([]byte, 60<<10+200)); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	conn.Close()
+	for started := time.Now(); len(client.cdn.sending)+len(client.cdn.large)+len(client.cdn.posts) > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Since(started) > 3*time.Second {
+			t.Fatal("places not given back")
+		}
+	}
+}
+
+// Behind the uploads of others a closed session stays in line with what was written.
+func TestNekoCDNCloseInLine(t *testing.T) {
+	node := newCDNNode(t)
+	client := newCDNClient(t, node.server.addr, func(times *cdnTimes) { times.linger = 200 * time.Millisecond })
+	conn := cdnDial(t, client)
+	if err := cdnEchoes(conn, 100); err != nil {
+		t.Fatal(err)
+	}
+	empty := cdnFill(client.cdn.sending)
+	const size = 600 << 10
+	if _, err := conn.Write(make([]byte, size)); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	time.Sleep(time.Second)
+	empty()
+	<-conn.(*cdnConn).ctx.Done()
+	echo := node.session(conn.(*cdnConn).id)
+	echo.access.Lock()
+	defer echo.access.Unlock()
+	if echo.bytes != size+100 {
+		t.Fatalf("%d of %d bytes", echo.bytes, size+100)
+	}
+}
+
+// A large piece keeps its place on the way into the network until it stops there.
+func TestNekoCDNKeepsPlace(t *testing.T) {
+	var moved atomic.Int64
+	var left [3]atomic.Bool
+	var bodies [3]*cdnBody
+	for i := range left {
+		bodies[i] = &cdnBody{byteReader: byteReader{data: make([]byte, 96<<10)}, moved: &moved}
+		defer bodies[i].keep(func() { left[i].Store(true) })()
+	}
+	// the first one moves, the second stops, the third waits for the connection
+	for step := range 3 {
+		for i := range 2 - min(step, 1) {
+			if _, err := bodies[i].Read(make([]byte, 16<<10)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(cdnPieceSlow * 4 / 5)
+	}
+	if left[0].Load() || !left[1].Load() || left[2].Load() {
+		t.Fatal("given back: ", left[0].Load(), left[1].Load(), left[2].Load())
+	}
+}

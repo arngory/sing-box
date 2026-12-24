@@ -66,7 +66,7 @@ var cdnDefaultTimes = cdnTimes{
 	failedFor: 10 * time.Second, closedFor: time.Second,
 	suspect: 5 * time.Second, pingWait: 10 * time.Second, quiet: 30 * time.Second, idle: 5 * time.Minute,
 	dead: 120 * time.Second, postWait: 130 * time.Second, postAgain: 200 * time.Millisecond,
-	postBusy: 30 * time.Second, linger: 10 * time.Second, lingerMost: 90 * time.Second, lastAnswer: 300 * time.Millisecond,
+	postBusy: 30 * time.Second, linger: 10 * time.Second, lingerMost: 10 * time.Minute, lastAnswer: 300 * time.Millisecond,
 }
 
 const (
@@ -76,7 +76,7 @@ const (
 	cdnSessions = 32
 	// the requests with a piece at once: the node takes 128 of a user, on all of its devices (§6)
 	cdnPosts = 60
-	// of them, at most as many with much in them: the first piece of a new flow and a few bytes do not wait for the
+	// of them, at most as many with much in them: the first bytes of a new flow and a few bytes do not wait for the
 	// uploads of others
 	cdnLargePosts = 44
 	// and of these, as many on their way into the network at once: each small one waits for a frame of all of them
