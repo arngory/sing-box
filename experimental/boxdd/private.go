@@ -11,7 +11,7 @@ package boxdd
 //     only after the handshake of worker_unix_relay.go;
 //   - a lock on the working directory: one daemon at a time over one store.
 //
-// It ends with the window: when its stdin closes or its parent is gone; the core stops and the system proxy is put
+// It ends with the window, or with the user's session: when its stdin closes or its parent is gone; the core stops and the system proxy is put
 // back as at a service's stop. A core that ran then is not started again with the next window.
 
 import (
@@ -143,11 +143,18 @@ func runPrivate() error {
 	// a window that is gone reads no stderr: a line written then must not end the process before the system proxy is
 	// put back. Taken, not ignored: a child would inherit that
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+	sessionEnded, closed, err := watchSessionEnd()
+	if err != nil {
+		// without it the next daemon puts back what this one leaves on (preparePrivate)
+		d.logger.Warn("watch the session's end: ", err)
+	}
+	defer closed()
 	fmt.Println("READY", bindPath)
 	select {
 	case <-stdinClosed:
 	case <-parentExited:
 	case <-signalChannel:
+	case <-sessionEnded:
 	}
 	watchdog := time.AfterFunc(privateCloseTimeout, func() {
 		log.Error("the private daemon did not close")

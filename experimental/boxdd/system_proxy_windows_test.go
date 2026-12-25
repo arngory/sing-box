@@ -413,6 +413,8 @@ func TestNekoDaemonsProxy(t *testing.T) {
 		{"http://127.0.0.1:2081", []string{"http://127.0.0.1:2080", "http://127.0.0.1:2081"}, true},
 		{"http://127.0.0.1:3128", []string{"http://127.0.0.1:2080", ""}, false},
 		{"http://corp.example:3128", []string{"http://127.0.0.1:2080", "http://127.0.0.1:2081"}, false},
+		{"127.0.0.1:2080", []string{"127.0.0.1:2080"}, true},
+		{"http://127.0.0.1:2080", []string{"127.0.0.1:2080"}, true},
 		{"", []string{""}, false},
 	} {
 		if got := values(1, c.server).isDaemons(c.servers...); got != c.want {

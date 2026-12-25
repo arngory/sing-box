@@ -188,8 +188,8 @@ func loadSavedSystemProxy(ownerUserID string) (*savedSystemProxy, error) {
 
 // isDaemons: the values are the daemon's own proxy on, as a crash leaves them, not the owner's settings: on, and the
 // server one the daemon sets (servers: this run's, and the last one set, which a crash may have left on another port).
-// It takes WinINet to write ProxyServer to the registry as it was given ("http://" and the address, as upstream's
-// Enable gives it).
+// It takes WinINet to write ProxyServer to the registry as it was given: the address, or, by a daemon before Niko
+// 0.2.2, "http://" and the address.
 func (s *savedSystemProxy) isDaemons(servers ...string) bool {
 	enabled, current := false, ""
 	for _, value := range s.Values {
@@ -204,7 +204,7 @@ func (s *savedSystemProxy) isDaemons(servers ...string) bool {
 		return false
 	}
 	for _, server := range servers {
-		if server == current {
+		if strings.TrimPrefix(server, "http://") == strings.TrimPrefix(current, "http://") {
 			return true
 		}
 	}

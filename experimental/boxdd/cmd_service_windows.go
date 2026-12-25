@@ -68,6 +68,7 @@ func addPlatformServiceCommands() {
 	commandService.AddCommand(commandServiceInstall)
 	commandService.AddCommand(commandServiceUninstall)
 	commandService.AddCommand(commandServiceSetInsecureMode)
+	addSetupCommands()
 }
 
 func serviceSetInsecureMode(value string) error {

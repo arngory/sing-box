@@ -102,7 +102,7 @@ func (p *windowsPlatformInterface) ProcessPlatformOptions(options option.TunPlat
 	}
 	p.systemProxy = systemProxy
 	// niko: the server as WinINet will have it, told apart from the owner's own (system_proxy_windows.go)
-	p.systemProxyServer = "http://" + M.ParseSocksaddrHostPort(httpProxyOptions.Server, httpProxyOptions.ServerPort).String()
+	p.systemProxyServer = M.ParseSocksaddrHostPort(httpProxyOptions.Server, httpProxyOptions.ServerPort).String()
 	err = p.applySystemProxyLocked()
 	if err != nil {
 		rollbackError := p.disableSystemProxyLocked()

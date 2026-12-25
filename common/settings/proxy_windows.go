@@ -28,7 +28,9 @@ func (p *WindowsSystemProxy) IsEnabled() bool {
 }
 
 func (p *WindowsSystemProxy) Enable() error {
-	err := wininet.SetSystemProxy("http://"+p.serverAddr.String(), strings.Join(p.bypassDomain, ";"))
+	// niko: host:port, as Windows' own settings write it: "http://" before it is no form of WinINet's, and programs that
+	// read the value themselves (Firefox, Java) take it for a host's name
+	err := wininet.SetSystemProxy(p.serverAddr.String(), strings.Join(p.bypassDomain, ";"))
 	if err != nil {
 		return err
 	}

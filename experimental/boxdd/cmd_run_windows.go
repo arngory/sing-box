@@ -101,16 +101,26 @@ func (s *windowsService) Execute(arguments []string, requests <-chan svc.ChangeR
 		}
 		serviceLogError(E.New("unexpected service command: ", uint32(request.Cmd)))
 	}
-	statuses <- svc.Status{State: svc.StopPending}
-	watchdog := time.AfterFunc(3*time.Second, func() {
+	statuses <- svc.Status{State: svc.StopPending, WaitHint: uint32((serviceCloseTimeout + 5*time.Second).Milliseconds())}
+	closed := make(chan struct{})
+	go func() {
+		d.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(serviceCloseTimeout):
+		// niko: the process ends all the same, but as a service that has stopped. Ended by os.Exit before it said so, it
+		// had failed for Windows, which started it again five seconds later (SetRecoveryActions): in the middle of the
+		// update that had stopped it, whose files were then in use
 		serviceLogError(E.New("daemon did not close"))
-		os.Exit(1)
-	})
-	d.Close()
-	watchdog.Stop()
+	}
 	statuses <- svc.Status{State: svc.Stopped}
 	return
 }
+
+// serviceCloseTimeout is the most a stop takes: a core with many connections, naive's Chromium among them.
+const serviceCloseTimeout = 10 * time.Second
 
 func serviceLogError(err error) {
 	eventLog, openError := eventlog.Open(serviceName)

@@ -77,8 +77,8 @@ func secureWindowsInstallation(executablePath string, allowUnsafeInstallation bo
 	}
 	err = applyProtectedTree(
 		installationDirectory,
-		"O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;AU)",
-		"O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)",
+		installationDirectorySecurity,
+		installationFileSecurity,
 	)
 	if err != nil {
 		return "", err
@@ -438,6 +438,11 @@ func validateInstallationAncestor(path string, allowUnsafePermissions bool) erro
 			continue
 		}
 		mask := uint32(accessControlEntry.Mask)
+		// niko: nobody deletes or renames the root of a drive, and a second drive's lets every user "modify" it, which
+		// says nothing of an installation's folder in it with an access of its own
+		if filepath.Dir(path) == path {
+			mask &^= windows.DELETE
+		}
 		dangerousAccess := uint32(windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER | windows.GENERIC_WRITE | windows.GENERIC_ALL | fileDeleteChildAccess)
 		if mask&dangerousAccess == 0 {
 			continue
