@@ -290,7 +290,8 @@ func (e *Endpoint) findLocalPeers(entries []option.YggdrasilMulticastOptions) (*
 
 // SetMulticast replaces the entries of a running endpoint, none turning the local network's peers off (neko): no beacon
 // goes out after it by the entries before, whose listeners close and which hear no other node within two seconds. The
-// links made stay while they live. The same entries again change nothing.
+// links made on an interface no entry names any more close; another password leaves them. The same entries again change
+// nothing.
 func (e *Endpoint) SetMulticast(entries []option.YggdrasilMulticastOptions) error {
 	if _, _, err := multicastSetup(entries); err != nil {
 		return err
@@ -303,11 +304,17 @@ func (e *Endpoint) SetMulticast(entries []option.YggdrasilMulticastOptions) erro
 	if slices.Equal(entries, e.multicastOptions) && (e.multicast != nil || len(entries) == 0) {
 		return nil
 	}
+	e.multicastOptions = slices.Clone(entries)
 	if e.multicast != nil {
-		e.multicast.retire()
+		e.multicast.retire(func() {
+			// one taken by a listener before it closed
+			e.multicastAccess.Lock()
+			defer e.multicastAccess.Unlock()
+			e.dropLocalLinks()
+		})
 		e.multicast = nil
 	}
-	e.multicastOptions = slices.Clone(entries)
+	e.dropLocalLinks()
 	if len(entries) == 0 {
 		return nil
 	}
@@ -322,10 +329,46 @@ func (e *Endpoint) SetMulticast(entries []option.YggdrasilMulticastOptions) erro
 // every interface has a name
 var noInterface = regexp.MustCompile(`^$`)
 
+// dropLocalLinks closes the links multicast made on the interfaces that no entry names now. Both sides' are known by a
+// link-local address and its interface; a peer the config names is kept apart by yggdrasil-go, which has no interface
+// for it.
+func (e *Endpoint) dropLocalLinks() {
+	_, named, err := multicastSetup(e.multicastOptions)
+	if err != nil {
+		return
+	}
+	conns := map[string]net.Conn{}
+	for _, peer := range e.core.PacketConn.PacketConn.Debug.GetPeers() {
+		if peer.Conn != nil {
+			conns[peer.Conn.RemoteAddr().String()] = peer.Conn
+		}
+	}
+	for _, peer := range e.core.GetPeers() {
+		link, err := url.Parse(peer.URI)
+		if err != nil {
+			continue
+		}
+		address, err := netip.ParseAddr(link.Hostname())
+		if err != nil || !address.IsLinkLocalUnicast() || address.Zone() == "" ||
+			slices.ContainsFunc(named, func(name *regexp.Regexp) bool { return name.MatchString(address.Zone()) }) {
+			continue
+		}
+		if !peer.Inbound {
+			err = e.core.RemovePeer(link, address.Zone())
+		} else if conn := conns[link.Host]; conn != nil {
+			// RemovePeer has no way to end a link that came in (it panics)
+			err = conn.Close()
+		}
+		if err != nil && !errors.Is(err, core.ErrLinkNotConfigured) && !errors.Is(err, net.ErrClosed) {
+			e.logger.Debug("close a link on the local network: ", err)
+		}
+	}
+}
+
 // retire ends it while the core goes on. yggdrasil-go's Stop leaves the listeners open for the core to close, but its
 // next round closes those of an interface no entry names any more: none is named from now on, and it is stopped once
-// that round has been.
-func (p *localPeers) retire() {
+// that round has been. closed is called then.
+func (p *localPeers) retire(closed func()) {
 	phony.Block(p.Multicast, func() {
 		for _, name := range p.interfaces {
 			*name = *noInterface
@@ -340,6 +383,7 @@ func (p *localPeers) retire() {
 			time.Sleep(100 * time.Millisecond)
 		}
 		_ = p.Stop()
+		closed()
 	}()
 }
 

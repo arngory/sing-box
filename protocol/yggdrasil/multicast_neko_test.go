@@ -5,6 +5,7 @@ package yggdrasil
 import (
 	"context"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -212,9 +213,23 @@ func TestNekoYggdrasilMulticastSwitch(t *testing.T) {
 	if !answers() {
 		t.Fatal("the listener of the beacon does not answer: ", address)
 	}
+	linked := func() bool {
+		up := func(e *Endpoint) bool {
+			return slices.ContainsFunc(e.core.GetPeers(), func(p core.PeerInfo) bool { return p.Up && len(p.Key) > 0 })
+		}
+		return up(a) && up(b)
+	}
+	within("no link", linked)
+	for _, p := range b.core.GetPeers() {
+		t.Logf("the link came in: %v", p.Inbound)
+	}
 	old := b.multicast
 	if err := b.SetMulticast(nil); err != nil || b.multicast != nil {
 		t.Fatal("not off: ", err)
+	}
+	// the link goes with it, on both sides
+	for _, node := range []*Endpoint{b, a} {
+		within("a link stays", func() bool { return len(node.core.GetPeers()) == 0 })
 	}
 	within("the listener is still open", func() bool { return !answers() })
 	within("it still runs", func() bool { return !old.IsStarted() })
