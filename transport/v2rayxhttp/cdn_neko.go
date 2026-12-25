@@ -393,12 +393,16 @@ type cdnRawConn struct {
 	net.Conn
 	heard *atomic.Int64
 	// each write goes in packets of its own, until the connection has passed
-	apart atomic.Pointer[net.TCPConn]
+	apart atomic.Bool
 }
 
 func (c *cdnRawConn) Write(b []byte) (int, error) {
-	if tcp := c.apart.Load(); tcp != nil {
-		return tcpsent.Apart(tcp, b)
+	if c.apart.Load() {
+		// the socket itself, where no layer between has a part in the writes: another outbound's encryption has, and so
+		// have the ways round DPI until they are done with the first bytes
+		if tcp, isTCP := N.UnwrapWriter(c.Conn).(*net.TCPConn); isTCP {
+			return tcpsent.Apart(tcp, b)
+		}
 	}
 	return c.Conn.Write(b)
 }
@@ -419,9 +423,7 @@ func (d *cdnRaw) DialContext(ctx context.Context, network string, destination M.
 		return nil, err
 	}
 	raw := &cdnRawConn{Conn: conn, heard: d.heard}
-	if tcp, isTCP := common.Cast[*net.TCPConn](conn); isTCP {
-		raw.apart.Store(tcp)
-	}
+	raw.apart.Store(true)
 	d.conn = raw
 	return raw, nil
 }
@@ -458,7 +460,7 @@ func (p *cdnPool) try(ctx context.Context, try *cdnTry) cdnTried {
 		return cdnTried{cdnTry: try, err: err, final: final}
 	}
 	if passed, noted := raw.(*cdnRawConn); noted {
-		passed.apart.Store(nil)
+		passed.apart.Store(false)
 	}
 	return cdnTried{cdnTry: try, link: link}
 }

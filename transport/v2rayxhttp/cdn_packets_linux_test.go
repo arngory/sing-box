@@ -19,7 +19,7 @@ func TestNekoCDNPackets(t *testing.T) {
 	client.cdn.connect = func(ctx context.Context, heard *atomic.Int64) (net.Conn, net.Conn, error) {
 		conn, raw, err := connect(ctx, heard)
 		if err == nil {
-			tcp = raw.(*cdnRawConn).apart.Load()
+			tcp = raw.(*cdnRawConn).Conn.(*net.TCPConn)
 		}
 		return conn, raw, err
 	}
@@ -46,7 +46,43 @@ func TestNekoCDNPackets(t *testing.T) {
 	if packets < uint32(pings) {
 		t.Fatalf("%d packets for %d pings", packets, pings)
 	}
-	if link.conn.(*cdnSocket).Conn.(*cdnRawConn).apart.Load() != nil {
+	if link.conn.(*cdnSocket).Conn.(*cdnRawConn).apart.Load() {
 		t.Error("a proven connection still writes so")
+	}
+}
+
+// cdnLayer is another outbound's connection: it changes what goes through it, and tells what is under it.
+type cdnLayer struct {
+	net.Conn
+	replaceable, through atomic.Bool
+}
+
+func (c *cdnLayer) Write(b []byte) (int, error) {
+	c.through.Store(true)
+	return c.Conn.Write(b)
+}
+
+func (c *cdnLayer) Upstream() any           { return c.Conn }
+func (c *cdnLayer) WriterReplaceable() bool { return c.replaceable.Load() }
+
+// A write goes past the layers under the connection only where they allow it.
+func TestNekoCDNLayers(t *testing.T) {
+	node := newCDNNode(t)
+	for _, replaceable := range []bool{false, true} {
+		under, err := net.Dial("tcp", node.server.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		layer := &cdnLayer{Conn: under}
+		layer.replaceable.Store(replaceable)
+		conn := &cdnRawConn{Conn: layer, heard: new(atomic.Int64)}
+		conn.apart.Store(true)
+		if n, writeErr := conn.Write([]byte("PRI")); n != 3 || writeErr != nil {
+			t.Error(n, writeErr)
+		}
+		if layer.through.Load() == replaceable {
+			t.Errorf("replaceable %v: through the layer: %v", replaceable, !replaceable)
+		}
+		conn.Close()
 	}
 }
