@@ -243,8 +243,9 @@ type attester struct {
 
 type attestFlight struct {
 	generation uint64
-	// answered: the server has given its nonce, so its connection is alive
+	// answered: the server has given its nonce, or refused the stream (refusal, set before), so its connection is alive
 	answered chan struct{}
+	refusal  error
 	// unasked: the server was not asked, the app has not come back from the last signature
 	unasked bool
 	done    chan struct{}
@@ -536,8 +537,8 @@ func (a *attester) fly(flight *attestFlight) {
 	close(flight.done)
 }
 
-// alive asks the server for a proof's nonce, or waits for the one asked for: nil once anything comes
-// (adapter.EntryOutbound). A phone that has not come back from its last signature cannot ask, which says nothing of the
+// alive asks the server for a proof's nonce, or waits for the one asked for: nil once one comes, its refusal of the
+// stream where it has none to give (adapter.EntryOutbound). A phone that has not come back from its last signature cannot ask, which says nothing of the
 // server.
 func (a *attester) alive(ctx context.Context, heard func(since time.Time) bool) error {
 	since := time.Now()
@@ -545,7 +546,7 @@ func (a *attester) alive(ctx context.Context, heard func(since time.Time) bool) 
 	var err error
 	select {
 	case <-flight.answered:
-		return nil
+		return flight.refusal
 	case <-flight.done:
 		if flight.unasked {
 			return nil
@@ -579,11 +580,16 @@ func (a *attester) proveOnce(ctx context.Context, flight *attestFlight, refused 
 	if err != nil {
 		return nil, E.Cause(err, "attest: no answer to the proof stream")
 	}
+	var refusal error
+	if status := headers[":status"]; status != "200" {
+		refusal = &refusedError{error: E.New("attest: the node answered ", status, " to the proof stream"), passing: status == "503"}
+	}
 	if refused == nil {
+		flight.refusal = refusal
 		close(flight.answered)
 	}
-	if status := headers[":status"]; status != "200" {
-		return nil, &refusedError{error: E.New("attest: the node answered ", status, " to the proof stream"), passing: status == "503"}
+	if refusal != nil {
+		return nil, refusal
 	}
 	nonce, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(strings.TrimSpace(headerValue(headers, attestNonceHeader)), "="))
 	if err != nil || len(nonce) != attestNonceSize {
