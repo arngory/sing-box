@@ -20,6 +20,34 @@ func Prompt(conn *net.TCPConn) {
 	})
 }
 
+// Apart writes b so that nothing written later goes in one packet with it. The system puts small writes together while
+// one before them is still in the queue of the network's interface, TCP_NODELAY or not.
+func Apart(conn *net.TCPConn, b []byte) (n int, err error) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	for n < len(b) && err == nil {
+		var sent int
+		var sendErr error
+		err = raw.Write(func(fd uintptr) bool {
+			for {
+				sent, sendErr = unix.SendmsgN(int(fd), b[n:], nil, nil, unix.MSG_EOR|unix.MSG_NOSIGNAL)
+				if sendErr != unix.EINTR {
+					return sendErr != unix.EAGAIN
+				}
+			}
+		})
+		if err == nil {
+			err = sendErr
+		}
+		if err == nil {
+			n += sent
+		}
+	}
+	return
+}
+
 // Of is how many bytes the other side's system has acknowledged, and whether more wait for that; nothing where the
 // system does not say it.
 func Of(conn *net.TCPConn) (acked uint64, queued bool) {

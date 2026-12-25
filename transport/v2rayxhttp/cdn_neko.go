@@ -31,8 +31,8 @@ import (
 type cdnTimes struct {
 	// §4.2: a new connection silent for this long is bad
 	silence time.Duration
-	// one that has opened and is silent for this long, or as long as it took to open, is doubted: others are tried
-	// beside it, of cdnTries in all. It may still pass
+	// one that has opened and is silent for this long, or twice as long as it took to open, is doubted: others are
+	// tried beside it, of cdnTries in all. It may still pass
 	doubt time.Duration
 	// one connection's TCP and TLS
 	dialWait time.Duration
@@ -40,7 +40,9 @@ type cdnTimes struct {
 	tryAgain time.Duration
 	// none passed: the profile does not work in this network, and the next flows are told so at once
 	failedFor time.Duration
-	// none opened: there is no network perhaps, and it may be back in a moment
+	// none passed, but some answered at first: the network freezes some connections, and the next ones may pass
+	frozenFor time.Duration
+	// they do not open: there is no network perhaps, and it may be back in a moment
 	closedFor time.Duration
 	// a request without an answer on a connection silent for as long: is it dead?
 	suspect time.Duration
@@ -64,7 +66,7 @@ type cdnTimes struct {
 
 var cdnDefaultTimes = cdnTimes{
 	silence: 3 * time.Second, doubt: time.Second, dialWait: 15 * time.Second, tryAgain: 500 * time.Millisecond,
-	failedFor: 10 * time.Second, closedFor: time.Second,
+	failedFor: 10 * time.Second, frozenFor: 2 * time.Second, closedFor: time.Second,
 	suspect: 5 * time.Second, pingWait: 10 * time.Second, quiet: 30 * time.Second, idle: 5 * time.Minute,
 	dead: 120 * time.Second, postWait: 130 * time.Second, postAgain: 200 * time.Millisecond,
 	postBusy: 30 * time.Second, linger: 10 * time.Second, lingerMost: 10 * time.Minute,
@@ -75,12 +77,8 @@ const (
 	cdnTries = 12
 	// so many are tried at once, after the first that opened and did not pass
 	cdnAtOnce = 3
-	// after so many that did not even open no more are tried
+	// after so many times that they did not even open no more are tried
 	cdnShut = 4
-	// the pings of a new connection: a round waits for all the answers of the one before. Written without a pause they
-	// would go in fewer packets, and it is the packets that are counted there. The edge ends a connection for hundreds
-	// at once
-	cdnRounds, cdnRoundPings = 5, 8
 	// the sessions of a connection, each with a request of its own all the time; the pieces of the uploads are in
 	// cdnPosts. Together under the 100 streams a CDN gives a connection
 	cdnSessions = 32
@@ -96,6 +94,12 @@ const (
 	// a question to the connection is less on the wire
 	cdnPingBytes = 128
 )
+
+// The pings of a new connection, each a packet of its own (cdnRawConn), as it is the packets that are counted there: a
+// round waits for all the answers of the one before, and the probe goes with the last. Each round is a way there and back
+// that the first flow waits for, and the system sends about ten packets at once on a new connection. The edge ends one
+// for hundreds of pings at once.
+var cdnRounds = [...]int{8, 16, 16}
 
 // cdnUserAgent: the CDN's edge reads it, and may treat a library's own name as a robot's.
 const cdnUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
@@ -276,14 +280,15 @@ type cdnTry struct {
 	heard atomic.Int64
 	// how long it may be silent before others are tried beside it
 	patience atomic.Int64
-	// TCP and TLS worked
-	opened atomic.Bool
+	began    time.Time
+	// TCP and TLS worked; and it answered the first round of the pings
+	opened, answered atomic.Bool
 }
 
 // search opens connections until one passes, cdnTries at most. One at a time while they are in good health: the next
-// begins when the one before fails or is silent for its patience, and that one may still win. After one that opened and
-// then failed or fell silent the network is one that freezes connections, and cdnAtOnce are tried at a time. failedFor:
-// for how long the error holds for others.
+// begins when the one before fails or is silent for its patience, and that one may still win. While one that opened is
+// silent, and after one that opened and failed, the network is one that freezes connections, and cdnAtOnce are tried at
+// a time. Where they do not even open, one at a time again. failedFor: for how long the error holds for others.
 func (p *cdnPool) search(ctx context.Context) (link *cdnLink, failedFor time.Duration, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	results := make(chan cdnTried, cdnTries)
@@ -301,14 +306,20 @@ func (p *cdnPool) search(ctx context.Context) (link *cdnLink, failedFor time.Dur
 		}
 	}()
 	failedFor = p.times.closedFor
-	tries, shut, atOnce := 0, 0, 1
+	tries, shut := 0, 0
+	// the last that ended had opened, or had not; one has answered
+	var freezes, away, answered bool
 	// where one did not open, the next waits
-	var started, notBefore time.Time
+	var lastAway, notBefore time.Time
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
 		// one that opens meanwhile has less patience from then on: looked at again within p.times.doubt
 		healthy, unopened, wake := 0, shut, p.times.doubt
+		atOnce := 1
+		if freezes {
+			atOnce = cdnAtOnce
+		}
 		for try := range pending {
 			left := time.Duration(try.patience.Load() - (cdnNow() - try.heard.Load()))
 			switch {
@@ -316,10 +327,13 @@ func (p *cdnPool) search(ctx context.Context) (link *cdnLink, failedFor time.Dur
 				healthy++
 				wake = min(wake, left)
 			case try.opened.Load():
-				atOnce = cdnAtOnce
+				atOnce, away = cdnAtOnce, false
 			default:
 				unopened++
 			}
+		}
+		if away {
+			atOnce = 1
 		}
 		for healthy < atOnce && tries < cdnTries && unopened < cdnShut {
 			if wait := time.Until(notBefore); wait > 0 {
@@ -328,11 +342,10 @@ func (p *cdnPool) search(ctx context.Context) (link *cdnLink, failedFor time.Dur
 			}
 			tries++
 			healthy++
-			try := &cdnTry{number: tries}
+			try := &cdnTry{number: tries, began: time.Now()}
 			try.heard.Store(cdnNow())
 			try.patience.Store(int64(p.times.silence))
 			pending[try] = true
-			started = time.Now()
 			go func() { results <- p.try(ctx, try) }()
 		}
 		if len(pending) == 0 && (tries == cdnTries || shut >= cdnShut) {
@@ -351,14 +364,18 @@ func (p *cdnPool) search(ctx context.Context) (link *cdnLink, failedFor time.Dur
 			err = result.err
 			p.debug("cdn: connection ", result.number, " of ", cdnTries, ": ", err)
 			if result.opened.Load() {
-				failedFor = p.times.failedFor
-				atOnce = cdnAtOnce
-			} else {
-				notBefore = started.Add(p.times.tryAgain << shut)
+				failedFor, freezes, away = p.times.failedFor, true, false
+				if answered = answered || result.answered.Load(); answered {
+					failedFor = p.times.frozenFor
+				}
+			} else if failedFor, away = p.times.closedFor, true; result.began.After(lastAway) {
+				// those under way when one did not open met the same trouble, and count once
+				lastAway = time.Now()
+				notBefore = result.began.Add(p.times.tryAgain << shut)
 				shut++
 			}
 			if result.final {
-				return nil, failedFor, err
+				return nil, p.times.failedFor, err
 			}
 		}
 	}
@@ -375,6 +392,15 @@ type cdnRaw struct {
 type cdnRawConn struct {
 	net.Conn
 	heard *atomic.Int64
+	// each write goes in packets of its own, until the connection has passed
+	apart atomic.Pointer[net.TCPConn]
+}
+
+func (c *cdnRawConn) Write(b []byte) (int, error) {
+	if tcp := c.apart.Load(); tcp != nil {
+		return tcpsent.Apart(tcp, b)
+	}
+	return c.Conn.Write(b)
 }
 
 func (c *cdnRawConn) Read(b []byte) (int, error) {
@@ -392,13 +418,16 @@ func (d *cdnRaw) DialContext(ctx context.Context, network string, destination M.
 	if err != nil {
 		return nil, err
 	}
-	d.conn = conn
-	return &cdnRawConn{conn, d.heard}, nil
+	raw := &cdnRawConn{Conn: conn, heard: d.heard}
+	if tcp, isTCP := common.Cast[*net.TCPConn](conn); isTCP {
+		raw.apart.Store(tcp)
+	}
+	d.conn = raw
+	return raw, nil
 }
 
 // try opens a connection, has it answer the pings and asks it for the probe's answer.
 func (p *cdnPool) try(ctx context.Context, try *cdnTry) cdnTried {
-	began := time.Now()
 	dialCtx, cancel := context.WithTimeout(ctx, p.times.dialWait)
 	defer cancel()
 	conn, raw, err := p.connect(dialCtx, &try.heard)
@@ -407,7 +436,9 @@ func (p *cdnPool) try(ctx context.Context, try *cdnTry) cdnTried {
 	}
 	try.heard.Store(cdnNow())
 	// a link on which it took long to open is a slow one
-	try.patience.Store(int64(min(max(p.times.doubt, time.Since(began)), p.times.silence)))
+	opening := time.Since(try.began)
+	silence := max(p.times.silence, min(opening, 2*p.times.silence))
+	try.patience.Store(int64(min(max(p.times.doubt, 2*opening), silence)))
 	try.opened.Store(true)
 	link := &cdnLink{
 		pool: p, waiting: make(map[*http.Request]time.Time), heard: &try.heard,
@@ -421,10 +452,13 @@ func (p *cdnPool) try(ctx context.Context, try *cdnTry) cdnTried {
 		conn.Close()
 		return cdnTried{cdnTry: try, err: err}
 	}
-	final, err := link.passes(ctx)
+	final, err := link.passes(ctx, silence, &try.answered)
 	if err != nil {
 		link.kill()
 		return cdnTried{cdnTry: try, err: err, final: final}
+	}
+	if passed, noted := raw.(*cdnRawConn); noted {
+		passed.apart.Store(nil)
 	}
 	return cdnTried{cdnTry: try, link: link}
 }
@@ -690,13 +724,12 @@ func (l *cdnLink) answers(ctx context.Context, wait time.Duration) bool {
 	return false
 }
 
-// passes: the connection answers the rounds of pings, then the probe. final: the server's own answer, no matter of the
-// connection.
-func (l *cdnLink) passes(ctx context.Context) (final bool, err error) {
+// passes: the connection answers the rounds of pings and the probe, and is never silent for longer than silence. final:
+// the server's own answer, no matter of the connection. answered: it did at first.
+func (l *cdnLink) passes(ctx context.Context, silence time.Duration, answered *atomic.Bool) (final bool, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// the socket's silence, not the body's: a slow link takes long for a frame, and the body comes in whole ones
-	silence := l.pool.times.silence
 	l.heard.Store(cdnNow())
 	var silent atomic.Bool
 	go func() {
@@ -715,21 +748,28 @@ func (l *cdnLink) passes(ctx context.Context) (final bool, err error) {
 			}
 		}
 	}()
-	for round := range cdnRounds {
-		if err = l.pings(ctx, cdnRoundPings); err != nil {
-			if silent.Load() {
-				return false, E.New("silent for ", silence, " in round ", round+1, " of the pings")
-			}
-			return false, E.Cause(hideTransportError(err), "round ", round+1, " of the pings")
-		}
-	}
-	cause := func(err error, got int64) error {
+	cause := func(err error, what ...any) error {
 		if silent.Load() {
-			return E.New("silent for ", silence, " after ", got, " bytes of the probe")
+			return E.New(append([]any{"silent for ", silence, " in "}, what...)...)
 		}
-		return E.Cause(hideTransportError(err), "probe")
+		return E.Cause(hideTransportError(err), what...)
 	}
-	return l.probe(ctx, cause)
+	last := len(cdnRounds) - 1
+	for round, n := range cdnRounds[:last] {
+		if err = l.pings(ctx, n); err != nil {
+			return false, cause(err, "round ", round+1, " of the pings")
+		}
+		answered.Store(true)
+	}
+	pings := make(chan error, 1)
+	go func() { pings <- l.pings(ctx, cdnRounds[last]) }()
+	if final, err = l.probe(ctx, cause); err != nil {
+		return
+	}
+	if err = <-pings; err != nil {
+		return false, cause(err, "the last round of the pings")
+	}
+	return false, nil
 }
 
 // pings sends n at once, each written by itself, and waits for all the answers.
@@ -747,14 +787,14 @@ func (l *cdnLink) pings(ctx context.Context, n int) error {
 }
 
 // probe is GET <path>/probe (§4.2).
-func (l *cdnLink) probe(ctx context.Context, cause func(err error, got int64) error) (final bool, err error) {
+func (l *cdnLink) probe(ctx context.Context, cause func(err error, what ...any) error) (final bool, err error) {
 	request, err := l.pool.client.newRequest(ctx, http.MethodGet, "probe", "", nil)
 	if err != nil {
 		return true, err
 	}
 	response, err := l.h2.RoundTrip(request)
 	if err != nil {
-		return false, cause(err, 0)
+		return false, cause(err, "the probe")
 	}
 	defer response.Body.Close()
 	switch response.StatusCode {
@@ -774,7 +814,7 @@ func (l *cdnLink) probe(ctx context.Context, cause func(err error, got int64) er
 			break
 		}
 		if readErr != nil {
-			return false, cause(readErr, got)
+			return false, cause(readErr, "the probe after ", got, " bytes")
 		}
 	}
 	if response.ContentLength >= 0 && got != response.ContentLength || got == 0 {

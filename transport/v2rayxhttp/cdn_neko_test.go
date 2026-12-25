@@ -62,7 +62,12 @@ func (c *cdnNode) session(id string) *cdnEcho {
 	return c.sessions[id]
 }
 
+// cdnReady orders what a test sets on its node before the requests of its client for the race detector, which does not
+// see through the writes of tcpsent.Apart.
+var cdnReady atomic.Int32
+
 func (c *cdnNode) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	cdnReady.Load()
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	switch {
 	case parts[0] != "token" || len(parts) < 2:
@@ -184,6 +189,7 @@ func cdnPlain(dst, src net.Conn, _ int32, _ bool) { _, _ = io.Copy(dst, src) }
 
 func newCDNClient(t *testing.T, addr string, shorter ...func(*cdnTimes)) *Client {
 	t.Helper()
+	cdnReady.Add(1)
 	meta, err := normalizeMeta(metaOptions{}, modePacketUp)
 	if err != nil {
 		t.Fatal(err)
@@ -197,9 +203,10 @@ func newCDNClient(t *testing.T, addr string, shorter ...func(*cdnTimes)) *Client
 	client.cdn = &cdnPool{
 		client: client, times: cdnDefaultTimes, transport: &http2.Transport{DisableCompression: true}, posts: make(chan struct{}, cdnPosts), large: make(chan struct{}, cdnLargePosts),
 		sending: make(chan struct{}, cdnLargeSending),
-		connect: func(ctx context.Context, _ *atomic.Int64) (net.Conn, net.Conn, error) {
-			conn, dialErr := N.SystemDialer.DialContext(ctx, "tcp", client.serverAddr)
-			return conn, conn, dialErr
+		connect: func(ctx context.Context, heard *atomic.Int64) (net.Conn, net.Conn, error) {
+			raw := &cdnRaw{Dialer: N.SystemDialer, heard: heard}
+			conn, dialErr := raw.DialContext(ctx, "tcp", client.serverAddr)
+			return conn, raw.conn, dialErr
 		},
 	}
 	for _, set := range shorter {
@@ -287,7 +294,7 @@ func TestNekoCDNSmallWrites(t *testing.T) {
 // A connection frozen after its first bytes gets no session: the next one does. With all of them frozen the profile
 // does not work here, and the next flow hears it at once.
 func TestNekoCDNFrozen(t *testing.T) {
-	shorter := func(times *cdnTimes) { times.silence = 400 * time.Millisecond }
+	shorter := func(times *cdnTimes) { times.silence, times.frozenFor = 400*time.Millisecond, 200*time.Millisecond }
 	for _, frozen := range []int32{1, 3, 100} {
 		t.Run(strconv.Itoa(int(frozen)), func(t *testing.T) {
 			node := newCDNNode(t)
@@ -310,8 +317,12 @@ func TestNekoCDNFrozen(t *testing.T) {
 				if _, err = client.DialContext(context.Background()); err == nil || time.Since(started) > 100*time.Millisecond {
 					t.Fatalf("the next after %s: %v", time.Since(started), err)
 				}
-				client.Close() // a new network: asked again
+				time.Sleep(200 * time.Millisecond) // it answered at first: soon asked again
 				if _, err = client.DialContext(context.Background()); err == nil || network.n.Load() != 2*cdnTries {
+					t.Fatalf("after the pause: %d connections, %v", network.n.Load(), err)
+				}
+				client.Close() // a new network: asked again
+				if _, err = client.DialContext(context.Background()); err == nil || network.n.Load() != 3*cdnTries {
 					t.Fatalf("another network: %d connections, %v", network.n.Load(), err)
 				}
 				return
@@ -889,6 +900,32 @@ func TestNekoCDNBlip(t *testing.T) {
 	time.Sleep(client.cdn.times.closedFor)
 	if err := cdnEchoes(cdnDial(t, client), 1000); err != nil {
 		t.Fatal("after it: ", err)
+	}
+}
+
+// The network goes away while several are tried at once: that is one trouble, not three, and it is waited for.
+func TestNekoCDNBlipAmongFrozen(t *testing.T) {
+	node := newCDNNode(t)
+	client := newCDNClient(t, node.server.addr, func(times *cdnTimes) {
+		times.silence, times.tryAgain = 300*time.Millisecond, 200*time.Millisecond
+	})
+	connect, tries := client.cdn.connect, atomic.Int32{}
+	started := time.Now()
+	client.cdn.connect = func(ctx context.Context, heard *atomic.Int64) (net.Conn, net.Conn, error) {
+		if tries.Add(1) == 1 {
+			// opens and says nothing
+			here, there := net.Pipe()
+			go func() { _, _ = io.Copy(io.Discard, there) }()
+			return here, here, nil
+		}
+		if time.Since(started) < 1200*time.Millisecond {
+			time.Sleep(10 * time.Millisecond)
+			return nil, nil, errors.New("network is unreachable")
+		}
+		return connect(ctx, heard)
+	}
+	if err := cdnEchoes(cdnDial(t, client), 1000); err != nil || tries.Load() > 8 {
+		t.Fatalf("%d tries: %v", tries.Load(), err)
 	}
 }
 
