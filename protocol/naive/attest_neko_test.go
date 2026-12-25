@@ -116,6 +116,8 @@ type attestNode struct {
 	strict  bool
 	// open: a relay's entry whose exit has app-attest off, the proof stream refused as any name it does not serve
 	open bool
+	// stranger: the site's answer to everything, the password being none of the entry's
+	stranger bool
 	// asked: the proof streams it refused
 	asked atomic.Int32
 	// never: every proof answered 0x01, the key unknown
@@ -176,6 +178,11 @@ func (n *attestNode) serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Padding", strings.Repeat("~", 16))
 		w.Header().Set("Niko-Refused", why)
 		w.WriteHeader(http.StatusForbidden)
+	}
+	if n.stranger {
+		n.asked.Add(1)
+		http.NotFound(w, r)
+		return
 	}
 	if r.Host == "attest.niko.arpa:0" {
 		if r.ProtoMajor == 3 {

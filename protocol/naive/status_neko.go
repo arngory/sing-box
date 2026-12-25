@@ -54,6 +54,7 @@ const (
 	refusedHeader         = "niko-refused"
 	refusedAttestRequired = "attest-required"
 	refusedAttest         = "attest"
+	refusedPolicy         = "policy"
 )
 
 // attestRefusal is a 403 of the node with Niko-Refused: attest-required, attest or policy.
@@ -63,6 +64,8 @@ func (e *attestRefusal) Error() string { return "refused by the node: " + e.valu
 
 // EntryRefused: policy is of the destination, the others are of the device (adapter.EntryRefusal)
 func (e *attestRefusal) EntryRefused() bool { return attestReported(e.value) }
+
+func (e *attestRefusal) EntryPolicy() bool { return e.value == refusedPolicy }
 
 // answeredError is the server's answer to the flow itself: the destination's refusal or silence, or the user's limit
 type answeredError struct{ error }

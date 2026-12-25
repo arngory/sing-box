@@ -146,6 +146,75 @@ func TestNekoRelayOpenUDP(t *testing.T) {
 	}
 }
 
+// An entry that refuses the device takes no TCP either, and one that says nothing is waited for once: the UDP goes where
+// the TCP does.
+func TestNekoRelayOpenUDPFollows(t *testing.T) {
+	defer naive.NekoSetEntryUDPTimes(1500*time.Millisecond, time.Second)()
+	destination := udpEchoServer(t)
+	node, leaf := openEntry(t)
+	node.stranger = true
+	outbound := relayClient(t, node.port, leaf, nil, "node")
+	for range 2 {
+		if answer := relayUDP(t, outbound, destination); answer != "ping" {
+			t.Fatal("refused by the entry: ", answer)
+		}
+	}
+	if node.asked.Load() != 1 {
+		t.Fatal("asked ", node.asked.Load(), " times")
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	outbound = relayClient(t, uint16(listener.Addr().(*net.TCPAddr).Port), leaf, nil, "node")
+	for i, limit := range []time.Duration{10 * time.Second, time.Second} {
+		started := time.Now()
+		if answer := relayUDP(t, outbound, destination); answer != "ping" || time.Since(started) > limit {
+			t.Fatalf("socket %d after %s: %s", i, time.Since(started), answer)
+		}
+	}
+}
+
+// What the policy refused is remembered of the set and the destination together, and a refusal for a reason this core
+// does not know leads nowhere.
+func TestNekoRelayAdaptiveFlows(t *testing.T) {
+	node, app, leaf := relayEntry(t)
+	node.answer = func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Niko-App-Set") {
+		case "bank-a":
+			relayAnswer(403, "Niko-Refused", "policy")(w, r)
+		case "bank-b":
+			node.relay(w, r)
+		default:
+			relayAnswer(403, "Niko-Refused", "later")(w, r)
+		}
+	}
+	_, outbound := adaptiveBox(t, node.port, leaf, app, "", "node")
+	echo := nekoStartEcho(t)
+	dial := func(set string) error {
+		conn, err := outbound.DialContext(adapter.WithContext(context.Background(),
+			&adapter.InboundContext{Destination: echo, NikoAppSet: set}), "tcp", echo)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		relayEchoes(t, conn)
+		return nil
+	}
+	for i, test := range []struct {
+		set   string
+		asked int32
+	}{{"bank-a", 1}, {"bank-b", 2}, {"bank-a", 2}, {"bank-b", 3}} {
+		if err := dial(test.set); err != nil || node.flows.Load() != test.asked {
+			t.Fatalf("flow %d: asked %d times: %v", i, node.flows.Load(), err)
+		}
+	}
+	if err := dial("bank-c"); err == nil {
+		t.Fatal("over by the adaptive way for an unknown reason")
+	}
+}
+
 // The administrator's adaptive mode: a destination the entry's policy refuses goes to the node, asked of the entry
 // once; an entry that is away does not send it there.
 func TestNekoRelayAdaptive(t *testing.T) {

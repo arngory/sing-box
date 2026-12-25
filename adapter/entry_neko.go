@@ -24,18 +24,36 @@ type EntryOutbound interface {
 	// EntryHeard: something of a flow has come from the server since then, its bytes or the answer to its opening.
 	EntryHeard(since time.Time) bool
 	// EntryAlive asks the server for an answer: an error where nothing at all comes while ctx lasts. A flow that waits
-	// then waits on a dead connection, not for its destination.
+	// then waits on a dead connection, not for its destination. A server that answers and does not take the device is
+	// alive, and the error is that EntryRefusal of its own.
 	EntryAlive(ctx context.Context) error
 	// EntryReset closes the outbound's connections: the next flow makes a new one.
 	EntryReset()
 }
 
 // EntryRefusal is an error of a dial or of EntryReady after the server's own answer: it is there, and does not take the
-// flow. whole: of this device, not of the
-// flow's destination, so that the next flow would be refused too.
+// flow. whole: of this device, not of the flow's destination, so that the next flow would be refused too.
 type EntryRefusal interface {
 	error
 	EntryRefused() (whole bool)
+}
+
+// EntryPolicy is a refusal that the entry's policy makes for the flow's destination (relay-entry-v1 §7.1): what the
+// adaptive mode sends through the node. A refusal whose reason is not known is none.
+type EntryPolicy interface {
+	error
+	EntryPolicy() bool
+}
+
+func IsEntryPolicy(err error) bool {
+	var policy EntryPolicy
+	return errors.As(err, &policy) && policy.EntryPolicy()
+}
+
+// IsEntryRefused: the entry answered, and does not take this device.
+func IsEntryRefused(err error) bool {
+	var refusal EntryRefusal
+	return errors.As(err, &refusal) && refusal.EntryRefused()
 }
 
 // EntryPassing is a refusal of the entry's that ends by itself in seconds, worth asking again soon: the relay has not

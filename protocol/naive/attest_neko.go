@@ -683,7 +683,8 @@ func (h *Outbound) EntryAlive(ctx context.Context) error {
 	return err
 }
 
-// askAlive asks for the proof stream without a proof to make: whatever the server says of it, a refusal too, it is there
+// askAlive asks for the proof stream without a proof to make: whatever the server says of it, it is there. Its refusal of
+// the device, the site's 404 to a password it does not know, is the error (adapter.EntryOutbound)
 func (h *Outbound) askAlive(ctx context.Context) error {
 	since := time.Now()
 	conn, err := h.dialStream(adapter.ContextWithKeepSession(ctx), M.Socksaddr{Fqdn: attestName}, nil)
@@ -696,7 +697,10 @@ func (h *Outbound) askAlive(ctx context.Context) error {
 		return E.New("naive: no stream under the connection")
 	}
 	asked := &statusConn{Conn: conn, ctx: ctx, logger: h.logger, headers: stream.WaitForHeadersContext, mustAnswer: true}
-	if err = asked.await(ctx); asked.checked.Load() || h.EntryHeard(since) {
+	if err = asked.await(ctx); adapter.IsEntryRefused(err) {
+		return err
+	}
+	if asked.checked.Load() || h.EntryHeard(since) {
 		return nil
 	}
 	return err

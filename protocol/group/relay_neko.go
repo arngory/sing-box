@@ -72,8 +72,8 @@ type Relay struct {
 	adaptive    adapter.Outbound
 
 	access sync.Mutex
-	// elsewhere: the destinations the entry's policy refused, for the adaptive way (under access)
-	elsewhere map[string]struct{}
+	// elsewhere: what the entry's policy refused, for the adaptive way, and until when (under access)
+	elsewhere map[relayFlow]time.Time
 	// tcp and udp: whether the entry takes each, they are connections of their own (under access)
 	tcp, udp relayDown
 	// network goes up with each new network and each reset of the entry's connections: a failure on the ones before
@@ -173,32 +173,46 @@ func (r *Relay) References() ([]string, []string) {
 	return tags, nil
 }
 
-// relayElsewhereLimit bounds the memory of refused destinations: past it, all are asked again
-const relayElsewhereLimit = 4096
+const (
+	// relayElsewhereLimit bounds the memory of refused destinations: past it, all are asked again
+	relayElsewhereLimit = 4096
+	// relayElsewhereFor: the policy refuses everything too while the relay has not read its lists yet, or does not know
+	// its country, and nothing tells the end of that
+	relayElsewhereFor = 10 * time.Minute
+)
 
-// goesElsewhere: the entry's policy has refused this destination before, and the adaptive way takes it
-func (r *Relay) goesElsewhere(destination M.Socksaddr) bool {
+// relayFlow is what the entry's policy decides by: the destination, and the app set that a proven phone's flow names
+type relayFlow struct{ set, destination string }
+
+func relayFlowOf(ctx context.Context, destination M.Socksaddr) relayFlow {
+	flow := relayFlow{destination: destination.String()}
+	if metadata := adapter.ContextFrom(ctx); metadata != nil {
+		flow.set = metadata.NikoAppSet
+	}
+	return flow
+}
+
+// goesElsewhere: the entry's policy has refused this flow before, and the adaptive way takes it
+func (r *Relay) goesElsewhere(flow relayFlow) bool {
 	if r.adaptive == nil {
 		return false
 	}
 	r.access.Lock()
 	defer r.access.Unlock()
-	_, loaded := r.elsewhere[destination.AddrString()]
-	return loaded
+	return time.Now().Round(0).Before(r.elsewhere[flow])
 }
 
-// setElsewhere is true where err is the entry's refusal of the destination and the adaptive way takes it
-func (r *Relay) setElsewhere(destination M.Socksaddr, err error) bool {
-	var refusal adapter.EntryRefusal
-	if r.adaptive == nil || !errors.As(err, &refusal) || refusal.EntryRefused() {
+// setElsewhere is true where err is the refusal of the entry's policy and the adaptive way takes the flow
+func (r *Relay) setElsewhere(flow relayFlow, err error) bool {
+	if r.adaptive == nil || !adapter.IsEntryPolicy(err) {
 		return false
 	}
 	r.access.Lock()
 	defer r.access.Unlock()
 	if r.elsewhere == nil || len(r.elsewhere) >= relayElsewhereLimit {
-		r.elsewhere = make(map[string]struct{})
+		r.elsewhere = make(map[relayFlow]time.Time)
 	}
-	r.elsewhere[destination.AddrString()] = struct{}{}
+	r.elsewhere[flow] = time.Now().Round(0).Add(relayElsewhereFor)
 	return true
 }
 
@@ -279,7 +293,8 @@ func (r *Relay) DialContext(ctx context.Context, network string, destination M.S
 	default:
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
-	if r.goesElsewhere(destination) {
+	flow := relayFlowOf(ctx, destination)
+	if r.goesElsewhere(flow) {
 		return r.adaptive.DialContext(ctx, network, destination)
 	}
 	conn, err := r.dialEntry(ctx, network, destination)
@@ -289,7 +304,7 @@ func (r *Relay) DialContext(ctx context.Context, network string, destination M.S
 	if relayGivenUp(ctx) || adapter.IsEntryAnswer(err) {
 		return nil, err
 	}
-	if r.setElsewhere(destination, err) {
+	if r.setElsewhere(flow, err) {
 		r.logger.InfoContext(ctx, "the relay's entry is not for ", destination, ", to ", r.adaptiveTag)
 		return r.adaptive.DialContext(ctx, network, destination)
 	}
@@ -432,7 +447,7 @@ func (r *Relay) tryEntry(ctx context.Context, network string, destination M.Sock
 			}()
 		case err := <-probed:
 			probed = nil
-			if err == nil {
+			if err == nil || adapter.IsEntryRefused(err) {
 				// alive: the flow waits for its destination, and is asked about less often, as each time costs the
 				// phone a signature
 				since, wait = time.Now(), 2*relayStall
@@ -568,6 +583,9 @@ func (r *Relay) takesTCP(ctx context.Context) (takes, changed bool) {
 				r.setWorked(network)
 				return true, false
 			}
+			if adapter.IsEntryRefused(err) {
+				return false, !r.setDown(network, false, err)
+			}
 			if renewed {
 				return false, true
 			}
@@ -599,7 +617,8 @@ func (r *Relay) takesTCP(ctx context.Context) (takes, changed bool) {
 			again = false
 			continue
 		}
-		return false, !r.setDown(network, result == relayUnready, err)
+		// without a proof to wait for, its silence is as a TCP flow's (dialEntry)
+		return false, !r.setDown(network, result == relayUnready && entry.EntryProves(), err)
 	}
 }
 
