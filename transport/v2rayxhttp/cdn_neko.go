@@ -40,7 +40,8 @@ type cdnTimes struct {
 	tryAgain time.Duration
 	// none passed: the profile does not work in this network, and the next flows are told so at once
 	failedFor time.Duration
-	// none passed, but some answered at first: the network freezes some connections, and the next ones may pass
+	// none passed, but some answered at first: the network freezes some connections, and the next ones may pass. Twice
+	// as long after each search in a row that ends so, up to failedFor
 	frozenFor time.Duration
 	// they do not open: there is no network perhaps, and it may be back in a moment
 	closedFor time.Duration
@@ -121,6 +122,8 @@ type cdnPool struct {
 	// none of the connections passed: until when, and why
 	failedUntil time.Time
 	failed      error
+	// so many searches in a row ended with none that passed
+	failures int
 }
 
 // cdnOpening is the search for a connection that passes, one for all the sessions that wait for it.
@@ -169,7 +172,7 @@ func (p *cdnPool) debug(args ...any) {
 func (p *cdnPool) reset() {
 	p.access.Lock()
 	links, opening := p.links, p.opening
-	p.links, p.opening, p.failed, p.failedUntil = nil, nil, nil, time.Time{}
+	p.links, p.opening, p.failed, p.failedUntil, p.failures = nil, nil, nil, time.Time{}, 0
 	p.access.Unlock()
 	if opening != nil {
 		opening.cancel()
@@ -254,10 +257,14 @@ func (p *cdnPool) open(ctx context.Context, opening *cdnOpening) {
 		err = nil
 	case err == nil:
 		p.links = append(p.links, link)
-		p.opening = nil
+		p.opening, p.failures = nil, 0
 		link.rest()
 	default:
 		p.opening = nil
+		if failedFor == p.times.frozenFor {
+			failedFor = min(failedFor<<min(p.failures, 8), p.times.failedFor)
+			p.failures++
+		}
 		p.failed, p.failedUntil = err, time.Now().Add(failedFor)
 	}
 	opening.err = err
@@ -368,9 +375,9 @@ func (p *cdnPool) search(ctx context.Context) (link *cdnLink, failedFor time.Dur
 				if answered = answered || result.answered.Load(); answered {
 					failedFor = p.times.frozenFor
 				}
-			} else if failedFor, away = p.times.closedFor, true; result.began.After(lastAway) {
-				// those under way when one did not open met the same trouble, and count once
-				lastAway = time.Now()
+			} else if failedFor, away = p.times.closedFor, true; result.began.Sub(lastAway).Abs() > p.times.tryAgain/5 {
+				// those begun together met the same trouble, and count once
+				lastAway = result.began
 				notBefore = result.began.Add(p.times.tryAgain << shut)
 				shut++
 			}

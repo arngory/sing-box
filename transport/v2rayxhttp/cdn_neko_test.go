@@ -321,8 +321,15 @@ func TestNekoCDNFrozen(t *testing.T) {
 				if _, err = client.DialContext(context.Background()); err == nil || network.n.Load() != 2*cdnTries {
 					t.Fatalf("after the pause: %d connections, %v", network.n.Load(), err)
 				}
+				for client.cdn.failures < 3 { // and later each time
+					_, _ = client.DialContext(context.Background())
+				}
+				if pause := time.Until(client.cdn.failedUntil); pause < 500*time.Millisecond || pause > 800*time.Millisecond {
+					t.Error("the pause after three: ", pause)
+				}
+				tried := network.n.Load()
 				client.Close() // a new network: asked again
-				if _, err = client.DialContext(context.Background()); err == nil || network.n.Load() != 3*cdnTries {
+				if _, err = client.DialContext(context.Background()); err == nil || network.n.Load() != tried+cdnTries {
 					t.Fatalf("another network: %d connections, %v", network.n.Load(), err)
 				}
 				return
@@ -900,6 +907,26 @@ func TestNekoCDNBlip(t *testing.T) {
 	time.Sleep(client.cdn.times.closedFor)
 	if err := cdnEchoes(cdnDial(t, client), 1000); err != nil {
 		t.Fatal("after it: ", err)
+	}
+}
+
+// Packets that are lost on the way to the edge: the profile says so after four connections, not after twelve.
+func TestNekoCDNBlackhole(t *testing.T) {
+	client := newCDNClient(t, "127.0.0.1:1", func(times *cdnTimes) {
+		// the real ones, ten times shorter
+		times.silence, times.doubt = 300*time.Millisecond, 100*time.Millisecond
+		times.dialWait, times.tryAgain = 1500*time.Millisecond, 50*time.Millisecond
+	})
+	var tries atomic.Int32
+	client.cdn.connect = func(ctx context.Context, _ *atomic.Int64) (net.Conn, net.Conn, error) {
+		tries.Add(1)
+		<-ctx.Done()
+		return nil, nil, ctx.Err()
+	}
+	started := time.Now()
+	_, err := client.DialContext(context.Background())
+	if took := time.Since(started); err == nil || tries.Load() != cdnShut || took > 3*time.Second {
+		t.Fatalf("%d connections, %s: %v", tries.Load(), took, err)
 	}
 }
 
