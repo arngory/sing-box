@@ -41,6 +41,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 
+	"github.com/Arceliar/phony"
 	"github.com/yggdrasil-network/yggdrasil-go/src/core"
 	"github.com/yggdrasil-network/yggdrasil-go/src/ipv6rwc"
 	"github.com/yggdrasil-network/yggdrasil-go/src/multicast"
@@ -80,9 +81,10 @@ type Endpoint struct {
 	// pumpIn holds it while it hands a packet to the device; Close takes it before it closes the device, so no
 	// packet reaches a closed device (gVisor's stack has no dispatcher then and panics) (neko)
 	delivering sync.Mutex
-	// the local network's peers (neko): started with the endpoint, stopped before its core
-	multicastOptions []multicast.SetupOption
-	multicast        *multicast.Multicast
+	// the local network's peers (neko): started with the endpoint, changed by SetMulticast, stopped before its core
+	multicastAccess  sync.Mutex
+	multicastOptions []option.YggdrasilMulticastOptions
+	multicast        *localPeers
 }
 
 const (
@@ -155,8 +157,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 		peers = append(peers, peerURL)
 	}
-	multicastOptions, err := multicastSetup(options.Multicast)
-	if err != nil {
+	if _, _, err = multicastSetup(options.Multicast); err != nil {
 		return nil, err
 	}
 	yggCore, err := core.New(certificate, &coreLogger{logger}, setup...)
@@ -177,7 +178,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
 		peers:     peers,
 
-		multicastOptions: multicastOptions,
+		multicastOptions: options.Multicast,
 	}
 	ep.inboundListed = options.InboundListed
 	ep.inboundSources = options.InboundSources
@@ -255,8 +256,10 @@ func (e *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return E.Cause(err, "add peer ", peer.Redacted())
 		}
 	}
+	e.multicastAccess.Lock()
+	defer e.multicastAccess.Unlock()
 	if len(e.multicastOptions) > 0 {
-		mc, err := multicast.New(e.core, &coreLogger{e.logger}, e.multicastOptions...)
+		mc, err := e.findLocalPeers(e.multicastOptions)
 		if err != nil {
 			// the mesh's peers still work: a local network that refuses the group is said, not fatal
 			e.logger.Warn("multicast on the local network: ", err)
@@ -267,19 +270,92 @@ func (e *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
-// multicastSetup reads the multicast entries as yggdrasil-go's module takes them (neko).
-func multicastSetup(entries []option.YggdrasilMulticastOptions) ([]multicast.SetupOption, error) {
-	var setup []multicast.SetupOption
+// localPeers is yggdrasil-go's multicast with the expressions its entries name their interfaces by (neko).
+type localPeers struct {
+	*multicast.Multicast
+	interfaces []*regexp.Regexp
+}
+
+func (e *Endpoint) findLocalPeers(entries []option.YggdrasilMulticastOptions) (*localPeers, error) {
+	setup, interfaces, err := multicastSetup(entries)
+	if err != nil {
+		return nil, err
+	}
+	mc, err := multicast.New(e.core, &coreLogger{e.logger}, setup...)
+	if err != nil {
+		return nil, err
+	}
+	return &localPeers{mc, interfaces}, nil
+}
+
+// SetMulticast replaces the entries of a running endpoint, none turning the local network's peers off (neko): no beacon
+// goes out after it by the entries before, whose listeners close and which hear no other node within two seconds. The
+// links made stay while they live. The same entries again change nothing.
+func (e *Endpoint) SetMulticast(entries []option.YggdrasilMulticastOptions) error {
+	if _, _, err := multicastSetup(entries); err != nil {
+		return err
+	}
+	e.multicastAccess.Lock()
+	defer e.multicastAccess.Unlock()
+	if !e.started.Load() {
+		return E.New("Yggdrasil is not running")
+	}
+	if slices.Equal(entries, e.multicastOptions) && (e.multicast != nil || len(entries) == 0) {
+		return nil
+	}
+	if e.multicast != nil {
+		e.multicast.retire()
+		e.multicast = nil
+	}
+	e.multicastOptions = slices.Clone(entries)
+	if len(entries) == 0 {
+		return nil
+	}
+	mc, err := e.findLocalPeers(entries)
+	if err != nil {
+		return E.Cause(err, "multicast on the local network")
+	}
+	e.multicast = mc
+	return nil
+}
+
+// every interface has a name
+var noInterface = regexp.MustCompile(`^$`)
+
+// retire ends it while the core goes on. yggdrasil-go's Stop leaves the listeners open for the core to close, but its
+// next round closes those of an interface no entry names any more: none is named from now on, and it is stopped once
+// that round has been.
+func (p *localPeers) retire() {
+	phony.Block(p.Multicast, func() {
+		for _, name := range p.interfaces {
+			*name = *noInterface
+		}
+	})
+	go func() {
+		// a round is at most two seconds away
+		for range 50 {
+			if len(p.Interfaces()) == 0 {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		_ = p.Stop()
+	}()
+}
+
+// multicastSetup reads the multicast entries as yggdrasil-go's module takes them, with their interfaces' expressions
+// (neko).
+func multicastSetup(entries []option.YggdrasilMulticastOptions) (setup []multicast.SetupOption, interfaces []*regexp.Regexp, err error) {
 	for _, entry := range entries {
 		if entry.Interface == "" {
-			return nil, E.New("multicast: an entry names no interface")
+			return nil, nil, E.New("multicast: an entry names no interface")
 		}
 		regex, err := regexp.Compile(entry.Interface)
 		if err != nil {
-			return nil, E.Cause(err, "multicast: interface ", entry.Interface)
+			return nil, nil, E.Cause(err, "multicast: interface ", entry.Interface)
 		}
 		if len(entry.Password) > 64 {
-			return nil, E.New("multicast: the password is longer than 64 bytes")
+			return nil, nil, E.New("multicast: the password is longer than 64 bytes")
 		}
 		setup = append(setup, multicast.MulticastInterface{
 			Regex:    regex,
@@ -289,8 +365,9 @@ func multicastSetup(entries []option.YggdrasilMulticastOptions) ([]multicast.Set
 			Priority: entry.Priority,
 			Password: entry.Password,
 		})
+		interfaces = append(interfaces, regex)
 	}
-	return setup, nil
+	return setup, interfaces, nil
 }
 
 // parsePeer checks a peer URI before the start, where the core would only refuse it later.
@@ -390,9 +467,13 @@ func (e *Endpoint) Close() error {
 		close(e.closed)
 	}
 	e.started.Store(false)
+	e.multicastAccess.Lock()
 	if e.multicast != nil {
+		// its listeners go with the core
 		_ = e.multicast.Stop()
+		e.multicast = nil
 	}
+	e.multicastAccess.Unlock()
 	e.core.Stop()
 	e.rwc.Close()
 	// a packet pumpIn read before the close is delivered or dropped before the device goes

@@ -5,6 +5,7 @@ import (
 	"github.com/miekg/dns"
 	C "github.com/sagernet/sing-box/constant"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"strconv"
@@ -116,11 +117,19 @@ func (s *selfServers) arrived(wait time.Duration) bool {
 	}
 }
 
+// selfFreePort is a port the core can take a moment later: below the ones the system gives to connections (from 32768 on
+// Linux), any of which may take a port of theirs in between.
 func selfFreePort(t *testing.T) int {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer listener.Close()
-	return listener.Addr().(*net.TCPAddr).Port
+	for range 100 {
+		port := 20000 + rand.IntN(12000)
+		listener, err := net.Listen("tcp4", "0.0.0.0:"+strconv.Itoa(port))
+		if err == nil {
+			listener.Close()
+			return port
+		}
+	}
+	t.Fatal("no free port")
+	return 0
 }
 
 // selfCore is a whole core: three inbounds, of which the direct outbound refuses "forward" this machine always and

@@ -18,7 +18,7 @@ import (
 
 // The entries as yggdrasil-go's module takes them: an interface named, a password it can hold.
 func TestNekoYggdrasilMulticastSetup(t *testing.T) {
-	setup, err := multicastSetup([]option.YggdrasilMulticastOptions{{Interface: "^wlan[0-9]+$", Beacon: true, Listen: true, Password: "p"}})
+	setup, _, err := multicastSetup([]option.YggdrasilMulticastOptions{{Interface: "^wlan[0-9]+$", Beacon: true, Listen: true, Password: "p"}})
 	if err != nil || len(setup) != 1 {
 		t.Fatal(setup, err)
 	}
@@ -31,7 +31,7 @@ func TestNekoYggdrasilMulticastSetup(t *testing.T) {
 		{Interface: "("},
 		{Interface: "eth0", Password: strings.Repeat("x", 65)},
 	} {
-		if _, err := multicastSetup([]option.YggdrasilMulticastOptions{bad}); err == nil {
+		if _, _, err := multicastSetup([]option.YggdrasilMulticastOptions{bad}); err == nil {
 			t.Errorf("taken: %+v", bad)
 		}
 	}
@@ -87,7 +87,7 @@ func TestNekoYggdrasilMulticastPeers(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(node.Stop)
-		setup, err := multicastSetup([]option.YggdrasilMulticastOptions{{
+		setup, _, err := multicastSetup([]option.YggdrasilMulticastOptions{{
 			Interface: "^" + iface + "$", Beacon: true, Listen: true, Password: password,
 		}})
 		if err != nil {
@@ -131,4 +131,119 @@ func TestNekoYggdrasilMulticastPeers(t *testing.T) {
 	if linked(a, stranger) || linked(stranger, a) || linked(b, stranger) {
 		t.Fatalf("a node with another password linked: %+v", stranger.GetPeers())
 	}
+}
+
+// SetMulticast on a node that runs: found with the user's password, another one takes over at once, and off closes the
+// listener the beacons named, which yggdrasil-go's own Stop leaves open.
+func TestNekoYggdrasilMulticastSwitch(t *testing.T) {
+	iface := multicastInterface()
+	if iface == "" {
+		t.Skip("no interface with an IPv6 link-local address and multicast")
+	}
+	entries := func(password string) []option.YggdrasilMulticastOptions {
+		return []option.YggdrasilMulticastOptions{{Interface: "^" + iface + "$", Beacon: true, Listen: true, Password: password}}
+	}
+	newNode := func(seed string) (*Endpoint, chan string) {
+		dialed := make(chan string, 64)
+		privateKey, err := parsePrivateKey(strings.Repeat(seed, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		certificate, err := selfSignedCertificate(privateKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logger := log.NewNOPFactory().Logger()
+		node, err := core.New(certificate, &coreLogger{logger}, core.LinkDialer{
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				select {
+				case dialed <- address:
+				default:
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, address)
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(node.Stop)
+		return &Endpoint{core: node, logger: logger}, dialed
+	}
+	within := func(what string, done func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); !done(); time.Sleep(100 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal(what)
+			}
+		}
+	}
+	a, dialed := newNode("d4")
+	b, _ := newNode("e5")
+	if err := a.SetMulticast(entries("first")); err == nil {
+		t.Fatal("taken before the start")
+	}
+	a.started.Store(true)
+	b.started.Store(true)
+	if err := a.SetMulticast([]option.YggdrasilMulticastOptions{{Interface: "("}}); err == nil {
+		t.Fatal("a bad expression taken")
+	}
+	for _, node := range []*Endpoint{a, b} {
+		if err := node.SetMulticast(entries("first")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	running := a.multicast
+	if err := a.SetMulticast(entries("first")); err != nil || a.multicast != running {
+		t.Fatal("the same entries started it anew: ", err)
+	}
+	var address string
+	select {
+	case address = <-dialed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the other node was not found")
+	}
+	answers := func() bool {
+		conn, err := net.DialTimeout("tcp", address, time.Second)
+		if err == nil {
+			conn.Close()
+		}
+		return err == nil
+	}
+	if !answers() {
+		t.Fatal("the listener of the beacon does not answer: ", address)
+	}
+	old := b.multicast
+	if err := b.SetMulticast(nil); err != nil || b.multicast != nil {
+		t.Fatal("not off: ", err)
+	}
+	within("the listener is still open", func() bool { return !answers() })
+	within("it still runs", func() bool { return !old.IsStarted() })
+	// off and on with another password: only a node that has it too is called
+	for len(dialed) > 0 {
+		<-dialed
+	}
+	if err := b.SetMulticast(entries("second")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(4 * time.Second)
+	for len(dialed) > 0 {
+		if again := <-dialed; again != address {
+			t.Fatal("called with the old password: ", again)
+		}
+	}
+	if err := a.SetMulticast(entries("second")); err != nil {
+		t.Fatal(err)
+	}
+	within("not found with the new password", func() bool {
+		for len(dialed) > 0 {
+			if <-dialed != address {
+				return true
+			}
+		}
+		return false
+	})
+	if err := a.SetMulticast(nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = b.SetMulticast(nil)
 }
