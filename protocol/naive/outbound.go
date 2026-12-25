@@ -68,8 +68,9 @@ type Outbound struct {
 	heard atomic.Int64
 	// neko: a relay's entry (exact_certificates): its connection outlives its last stream by entryLinger. linger is the
 	// timer that ends it, nil while none runs
-	entry  bool
-	linger *time.Timer
+	entry   bool
+	lingers bool
+	linger  *time.Timer
 	// neko: the entry's open connections (entrySent), nil for another outbound
 	entryConns *entryConns
 	// neko: icmp-v1, nil without the icmp option
@@ -380,6 +381,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		awaitDial: options.AwaitDial,
 		attest:    attest,
 		entry:     isEntry,
+		lingers:   isEntry,
 
 		entryConns: conns,
 	}
@@ -516,7 +518,11 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		}
 		if h.awaitDial || checked.mustAnswer {
 			// the dial's outcome at the destination before the connection is handed out (neko)
-			if err = checked.await(ctx); err != nil {
+			err = checked.await(ctx)
+			if h.entry && checked.checked.Load() {
+				h.heard.Store(time.Now().UnixNano())
+			}
+			if err != nil {
 				conn.Close()
 				return nil, err
 			}
@@ -701,7 +707,7 @@ func (h *Outbound) dialStream(ctx context.Context, destination M.Socksaddr, head
 	if lingering, canLinger := upstreamOf[interface{ SetHalfCloseLinger(time.Duration) }](conn); canLinger {
 		lingering.SetHalfCloseLinger(halfCloseLinger)
 	}
-	if h.attest != nil && h.attest.exact && !keepSession {
+	if h.entry && !keepSession {
 		conn = &heardConn{NaiveConn: conn, heard: &h.heard}
 	}
 	return &streamConn{NaiveConn: conn, onClose: func() { h.releaseStream(keepSession) }}, nil
@@ -721,7 +727,7 @@ func (h *Outbound) releaseStream(keepSession bool) {
 	h.streams--
 	if h.closeIdle && h.streams == 0 {
 		// whatever stream was the last, a proof's too: nothing else would end the connection
-		if h.entry {
+		if h.lingers {
 			h.lingerLocked()
 		} else if !keepSession {
 			h.closeAllConnections()
@@ -758,7 +764,7 @@ func (h *Outbound) lingerLocked() {
 func (h *Outbound) stopLinger() error {
 	h.streamAccess.Lock()
 	defer h.streamAccess.Unlock()
-	h.entry = false
+	h.lingers = false
 	if h.linger != nil {
 		h.linger.Stop()
 		h.linger = nil

@@ -114,6 +114,10 @@ type attestNode struct {
 	keyID   []byte
 	binding []byte
 	strict  bool
+	// open: a relay's entry whose exit has app-attest off, the proof stream refused as any name it does not serve
+	open bool
+	// asked: the proof streams it refused
+	asked atomic.Int32
 	// never: every proof answered 0x01, the key unknown
 	unknown bool
 	// learning: the same while it is set
@@ -176,6 +180,11 @@ func (n *attestNode) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Host == "attest.niko.arpa:0" {
 		if r.ProtoMajor == 3 {
 			n.udpProofs.Add(1)
+		}
+		if n.open {
+			n.asked.Add(1)
+			refuse("policy")
+			return
 		}
 		n.prove(w, r, state)
 		return

@@ -14,6 +14,9 @@ type EntryOutbound interface {
 	Outbound
 	// EntryReady is nil where the server answers and holds the device for proven, or asks for no proof.
 	EntryReady(ctx context.Context) error
+	// EntryProves: the device proves itself to the server, so a nil of EntryReady is the server's own word. Without a
+	// proof nothing has been asked yet.
+	EntryProves() bool
 	// EntryProven: EntryReady would be nil at once.
 	EntryProven() bool
 	// EntryUDPProven: the same of the connection that the UDP goes over, one of its own.

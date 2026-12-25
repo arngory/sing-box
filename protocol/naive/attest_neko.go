@@ -649,6 +649,8 @@ func (h *Outbound) EntryReady(ctx context.Context) error {
 	return h.attest.proven(ctx)
 }
 
+func (h *Outbound) EntryProves() bool { return h.attest != nil }
+
 func (h *Outbound) EntryProven() bool {
 	return h.attest == nil || h.attest.attested()
 }
@@ -661,13 +663,14 @@ func (h *Outbound) EntryHeard(since time.Time) bool {
 	return time.Unix(0, h.heard.Load()).After(since)
 }
 
-// EntryAlive: without app-attest nothing is asked, a flow's own wait says it
 func (h *Outbound) EntryAlive(ctx context.Context) error {
-	if h.attest == nil {
-		return nil
-	}
 	before, _ := h.entrySent()
-	err := h.attest.alive(ctx, h.EntryHeard)
+	var err error
+	if h.attest != nil {
+		err = h.attest.alive(ctx, h.EntryHeard)
+	} else {
+		err = h.askAlive(ctx)
+	}
 	if err == nil {
 		return nil
 	}
@@ -675,6 +678,25 @@ func (h *Outbound) EntryAlive(ctx context.Context) error {
 	// connection is no dead one
 	if acked, waiting := h.entrySent(); waiting && acked > before {
 		h.heard.Store(time.Now().UnixNano())
+		return nil
+	}
+	return err
+}
+
+// askAlive asks for the proof stream without a proof to make: whatever the server says of it, a refusal too, it is there
+func (h *Outbound) askAlive(ctx context.Context) error {
+	since := time.Now()
+	conn, err := h.dialStream(adapter.ContextWithKeepSession(ctx), M.Socksaddr{Fqdn: attestName}, nil)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	stream, isStream := upstreamOf[*cronet.BidirectionalConn](conn)
+	if !isStream {
+		return E.New("naive: no stream under the connection")
+	}
+	asked := &statusConn{Conn: conn, ctx: ctx, logger: h.logger, headers: stream.WaitForHeadersContext, mustAnswer: true}
+	if err = asked.await(ctx); asked.checked.Load() || h.EntryHeard(since) {
 		return nil
 	}
 	return err

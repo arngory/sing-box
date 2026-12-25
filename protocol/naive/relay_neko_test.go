@@ -42,14 +42,24 @@ func entryClient(t *testing.T, port uint16, certificate []byte, app *attestApp) 
 
 func relayBox(t *testing.T, port uint16, certificate []byte, app *attestApp, fallback string) (*box.Box, adapter.Outbound) {
 	t.Helper()
+	return adaptiveBox(t, port, certificate, app, fallback, "")
+}
+
+func adaptiveBox(t *testing.T, port uint16, certificate []byte, app *attestApp, fallback, adaptive string) (*box.Box, adapter.Outbound) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(include.Context(context.Background()))
 	t.Cleanup(cancel)
-	ctx = service.ContextWith[adapter.NikoAttest](ctx, app)
+	// no app: an entry that takes a device without a proof
+	var attest *option.NaiveAttestOptions
+	if app != nil {
+		ctx = service.ContextWith[adapter.NikoAttest](ctx, app)
+		attest = &option.NaiveAttestOptions{NodeID: attestTestNode, ListsVersion: 7, UnattestedDeny: true}
+	}
 	instance, err := box.New(box.Options{Context: ctx, Options: option.Options{
 		Log: &option.LogOptions{Level: "error"},
 		Outbounds: []option.Outbound{
 			{Type: C.TypeDirect, Tag: "node"},
-			{Type: C.TypeNikoRelay, Tag: "relay", Options: &option.NikoRelayOutboundOptions{Outbound: "entry", Fallback: fallback}},
+			{Type: C.TypeNikoRelay, Tag: "relay", Options: &option.NikoRelayOutboundOptions{Outbound: "entry", Fallback: fallback, Adaptive: adaptive}},
 			{Type: C.TypeNaive, Tag: "entry", Options: &option.NaiveOutboundOptions{
 				ServerOptions:               option.ServerOptions{Server: "127.0.0.1", ServerPort: port},
 				Username:                    "niko",
@@ -57,7 +67,7 @@ func relayBox(t *testing.T, port uint16, certificate []byte, app *attestApp, fal
 				AwaitDial:                   true,
 				UDPDatagram:                 true,
 				ExactCertificates:           badoption.Listable[[]byte]{certificate},
-				Attest:                      &option.NaiveAttestOptions{NodeID: attestTestNode, ListsVersion: 7, UnattestedDeny: true},
+				Attest:                      attest,
 				OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{TLS: &option.OutboundTLSOptions{Enabled: true}},
 			}},
 		},

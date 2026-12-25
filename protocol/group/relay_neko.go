@@ -66,10 +66,14 @@ type Relay struct {
 	logger      logger.ContextLogger
 	entryTag    string
 	fallbackTag string
+	adaptiveTag string
 	entry       adapter.Outbound
 	fallback    adapter.Outbound
+	adaptive    adapter.Outbound
 
 	access sync.Mutex
+	// elsewhere: the destinations the entry's policy refused, for the adaptive way (under access)
+	elsewhere map[string]struct{}
 	// tcp and udp: whether the entry takes each, they are connections of their own (under access)
 	tcp, udp relayDown
 	// network goes up with each new network and each reset of the entry's connections: a failure on the ones before
@@ -118,12 +122,21 @@ func NewRelay(ctx context.Context, router adapter.Router, logger log.ContextLogg
 		}
 		dependencies = append(dependencies, options.Fallback)
 	}
+	if options.Adaptive != "" {
+		if options.Adaptive == options.Outbound {
+			return nil, E.New("the adaptive way is the outbound itself: ", options.Adaptive)
+		}
+		if options.Adaptive != options.Fallback {
+			dependencies = append(dependencies, options.Adaptive)
+		}
+	}
 	return &Relay{
 		Adapter:     outbound.NewAdapter(C.TypeNikoRelay, tag, []string{N.NetworkTCP, N.NetworkUDP}, dependencies),
 		manager:     service.FromContext[adapter.OutboundManager](ctx),
 		logger:      logger,
 		entryTag:    options.Outbound,
 		fallbackTag: options.Fallback,
+		adaptiveTag: options.Adaptive,
 	}, nil
 }
 
@@ -140,16 +153,53 @@ func (r *Relay) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return E.New("fallback not found: ", r.fallbackTag)
 		}
 	}
+	if r.adaptiveTag != "" {
+		if r.adaptive, loaded = r.manager.Outbound(r.adaptiveTag); !loaded {
+			return E.New("adaptive outbound not found: ", r.adaptiveTag)
+		}
+	}
 	return nil
 }
 
 // References leaves the entry out: it keeps no idle connection for long (naive.entryLinger) and proves on a flow's demand, not on the timer, for
 // the few apps that use it.
 func (r *Relay) References() ([]string, []string) {
-	if r.fallbackTag == "" {
-		return nil, nil
+	var tags []string
+	for _, tag := range []string{r.fallbackTag, r.adaptiveTag} {
+		if tag != "" && !common.Contains(tags, tag) {
+			tags = append(tags, tag)
+		}
 	}
-	return []string{r.fallbackTag}, nil
+	return tags, nil
+}
+
+// relayElsewhereLimit bounds the memory of refused destinations: past it, all are asked again
+const relayElsewhereLimit = 4096
+
+// goesElsewhere: the entry's policy has refused this destination before, and the adaptive way takes it
+func (r *Relay) goesElsewhere(destination M.Socksaddr) bool {
+	if r.adaptive == nil {
+		return false
+	}
+	r.access.Lock()
+	defer r.access.Unlock()
+	_, loaded := r.elsewhere[destination.AddrString()]
+	return loaded
+}
+
+// setElsewhere is true where err is the entry's refusal of the destination and the adaptive way takes it
+func (r *Relay) setElsewhere(destination M.Socksaddr, err error) bool {
+	var refusal adapter.EntryRefusal
+	if r.adaptive == nil || !errors.As(err, &refusal) || refusal.EntryRefused() {
+		return false
+	}
+	r.access.Lock()
+	defer r.access.Unlock()
+	if r.elsewhere == nil || len(r.elsewhere) >= relayElsewhereLimit {
+		r.elsewhere = make(map[string]struct{})
+	}
+	r.elsewhere[destination.AddrString()] = struct{}{}
+	return true
 }
 
 func (r *Relay) InterfaceUpdated(ctx context.Context) {
@@ -229,12 +279,19 @@ func (r *Relay) DialContext(ctx context.Context, network string, destination M.S
 	default:
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
+	if r.goesElsewhere(destination) {
+		return r.adaptive.DialContext(ctx, network, destination)
+	}
 	conn, err := r.dialEntry(ctx, network, destination)
 	if err == nil {
 		return conn, nil
 	}
 	if relayGivenUp(ctx) || adapter.IsEntryAnswer(err) {
 		return nil, err
+	}
+	if r.setElsewhere(destination, err) {
+		r.logger.InfoContext(ctx, "the relay's entry is not for ", destination, ", to ", r.adaptiveTag)
+		return r.adaptive.DialContext(ctx, network, destination)
 	}
 	if r.fallback == nil {
 		return nil, E.Cause(err, "the relay's entry, no fallback")
@@ -326,7 +383,9 @@ func (r *Relay) tryEntry(ctx context.Context, network string, destination M.Sock
 			result <- opened{unready: true, err: E.Cause(err, "not ready")}
 			return
 		}
-		r.setWorked(generation)
+		if entry.EntryProves() {
+			r.setWorked(generation)
+		}
 		close(ready)
 		conn, err := entry.DialContext(adapter.ContextWithAnswerRequired(dialCtx), network, destination)
 		result <- opened{conn: conn, err: err}
@@ -353,7 +412,11 @@ func (r *Relay) tryEntry(ctx context.Context, network string, destination M.Sock
 				// the entry serves other flows, on a slow link perhaps: this one had no answer in time
 				expired = relayRefusedFlow
 			}
-			return done.conn, relayResultOf(done.err, expired), done.err
+			outcome := relayResultOf(done.err, expired)
+			if outcome == relayAnswered || outcome == relayRefusedFlow {
+				r.setWorked(generation)
+			}
+			return done.conn, outcome, done.err
 		case <-stall.C:
 			if entry.EntryHeard(since) {
 				since = time.Now()
@@ -517,6 +580,12 @@ func (r *Relay) takesTCP(ctx context.Context) (takes, changed bool) {
 		readyCtx, cancel := context.WithTimeout(ctx, relayReadyWait)
 		err := entry.EntryReady(readyCtx)
 		cancel()
+		if err == nil && !entry.EntryProves() {
+			// nothing has been asked of it so far
+			aliveCtx, aliveCancel := context.WithTimeout(ctx, relayReadyWait)
+			err = entry.EntryAlive(aliveCtx)
+			aliveCancel()
+		}
 		if err == nil {
 			r.setWorked(network)
 			return true, false
