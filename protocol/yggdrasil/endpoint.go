@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -344,15 +345,12 @@ func (e *Endpoint) dropLocalLinks() {
 		}
 	}
 	for _, peer := range e.core.GetPeers() {
-		link, err := url.Parse(peer.URI)
-		if err != nil {
-			continue
-		}
-		address, err := netip.ParseAddr(link.Hostname())
-		if err != nil || !address.IsLinkLocalUnicast() || address.Zone() == "" ||
+		link, address := localLink(peer.URI)
+		if !address.IsLinkLocalUnicast() || address.Zone() == "" ||
 			slices.ContainsFunc(named, func(name *regexp.Regexp) bool { return name.MatchString(address.Zone()) }) {
 			continue
 		}
+		var err error
 		if !peer.Inbound {
 			err = e.core.RemovePeer(link, address.Zone())
 		} else if conn := conns[link.Host]; conn != nil {
@@ -365,9 +363,28 @@ func (e *Endpoint) dropLocalLinks() {
 	}
 }
 
+// localLink reads a link's URI as yggdrasil-go writes it. url.Parse refuses the zone of an interface whose name is not
+// ASCII ("Беспроводная сеть" of a Russian Windows), though url.URL writes it.
+func localLink(uri string) (link *url.URL, address netip.Addr) {
+	scheme, host, _ := strings.Cut(uri, "://")
+	host, err := url.PathUnescape(host)
+	if err != nil {
+		return nil, netip.Addr{}
+	}
+	at, err := netip.ParseAddrPort(host)
+	if err != nil {
+		return nil, netip.Addr{}
+	}
+	return &url.URL{Scheme: scheme, Host: host}, at.Addr()
+}
+
+// handshakeOver: a link taken before the listeners closed is known to the core by then, or gone (yggdrasil-go's six
+// seconds).
+const handshakeOver = 7 * time.Second
+
 // retire ends it while the core goes on. yggdrasil-go's Stop leaves the listeners open for the core to close, but its
 // next round closes those of an interface no entry names any more: none is named from now on, and it is stopped once
-// that round has been. closed is called then.
+// that round has been. closed is called then, and once more for the links that were being made.
 func (p *localPeers) retire(closed func()) {
 	phony.Block(p.Multicast, func() {
 		for _, name := range p.interfaces {
@@ -383,6 +400,8 @@ func (p *localPeers) retire(closed func()) {
 			time.Sleep(100 * time.Millisecond)
 		}
 		_ = p.Stop()
+		closed()
+		time.Sleep(handshakeOver)
 		closed()
 	}()
 }

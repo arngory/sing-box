@@ -487,6 +487,11 @@ func relayResultOf(err error, expired relayResult) relayResult {
 // not pass, in a network that lets none out, is refused while the entry takes the TCP, or the service would see the
 // app come from two countries at once.
 func (r *Relay) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	// what the entry's policy refuses goes the adaptive way, as the TCP does
+	flow := relayFlowOf(ctx, destination)
+	if r.goesElsewhere(flow) {
+		return r.adaptive.ListenPacket(ctx, destination)
+	}
 	var err error
 	for try := 1; ; try++ {
 		if _, _, err = r.state(); err != nil && r.fallback != nil {
@@ -499,6 +504,10 @@ func (r *Relay) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.
 		}
 		if relayGivenUp(ctx) || adapter.IsEntryAnswer(err) {
 			return nil, err
+		}
+		if r.setElsewhere(flow, err) {
+			r.logger.InfoContext(ctx, "the relay's entry is not for UDP to ", destination, ", to ", r.adaptiveTag)
+			return r.adaptive.ListenPacket(ctx, destination)
 		}
 		if r.fallback == nil {
 			return nil, E.Cause(err, "the relay's entry, no fallback")

@@ -5,6 +5,8 @@ package yggdrasil
 import (
 	"context"
 	"net"
+	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -134,6 +136,22 @@ func TestNekoYggdrasilMulticastPeers(t *testing.T) {
 	}
 }
 
+func TestNekoYggdrasilLocalLink(t *testing.T) {
+	for _, host := range []string{"[fe80::1%eth0]:9001", "[fe80::1%Беспроводная сеть]:9001", "[fe80::1%Ethernet (2)]:9001", "[fe80::1%a#b[1]]:9001"} {
+		written := (&url.URL{Scheme: "tls", Host: host}).String()
+		link, address := localLink(written)
+		if link == nil || link.String() != written || link.Host != host || !address.IsLinkLocalUnicast() ||
+			!strings.Contains(host, "%"+address.Zone()+"]") {
+			t.Errorf("%s: %v %v", written, link, address)
+		}
+	}
+	for _, other := range []string{"tls://ygg.example.com:443", "socks://127.0.0.1:1080/example.com:443", ""} {
+		if link, address := localLink(other); address.IsLinkLocalUnicast() {
+			t.Errorf("%s: %v %v", other, link, address)
+		}
+	}
+}
+
 // SetMulticast on a node that runs: found with the user's password, another one takes over at once, and off closes the
 // listener the beacons named, which yggdrasil-go's own Stop leaves open.
 func TestNekoYggdrasilMulticastSwitch(t *testing.T) {
@@ -142,7 +160,7 @@ func TestNekoYggdrasilMulticastSwitch(t *testing.T) {
 		t.Skip("no interface with an IPv6 link-local address and multicast")
 	}
 	entries := func(password string) []option.YggdrasilMulticastOptions {
-		return []option.YggdrasilMulticastOptions{{Interface: "^" + iface + "$", Beacon: true, Listen: true, Password: password}}
+		return []option.YggdrasilMulticastOptions{{Interface: "^" + regexp.QuoteMeta(iface) + "$", Beacon: true, Listen: true, Password: password}}
 	}
 	newNode := func(seed string) (*Endpoint, chan string) {
 		dialed := make(chan string, 64)

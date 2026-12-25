@@ -262,6 +262,29 @@ func TestNekoRelayUDPAnswers(t *testing.T) {
 	}
 }
 
+// The administrator's adaptive mode with no fallback: UDP the entry's policy refuses goes to the node as the TCP would,
+// asked of the entry once; a refusal of the device goes nowhere.
+func TestNekoRelayUDPAdaptive(t *testing.T) {
+	node, app, leaf := relayUDPEntry(t)
+	node.udpAnswer = relayAnswer(403, "Niko-Refused", "policy")
+	_, outbound := adaptiveBox(t, node.port, leaf, app, "", "node")
+	destination := udpEchoServer(t)
+	for range 2 {
+		if answer := relayUDP(t, outbound, destination); answer != "ping" {
+			t.Fatal(answer)
+		}
+	}
+	if asked := node.udpFlows.Load(); asked != 1 {
+		t.Fatal("the entry was asked ", asked, " times")
+	}
+	node, app, leaf = relayUDPEntry(t)
+	node.udpAnswer = relayAnswer(403, "Niko-Refused", "attest")
+	_, outbound = adaptiveBox(t, node.port, leaf, app, "", "node")
+	if answer := relayUDP(t, outbound, destination); answer != "refused" {
+		t.Fatal("over by the adaptive way, though the entry refuses the device: ", answer)
+	}
+}
+
 // Nothing passes over UDP: refused while the entry takes TCP, once waited for. Where the entry is not there at all, the
 // UDP goes where the TCP does.
 func TestNekoRelayUDPBlocked(t *testing.T) {
