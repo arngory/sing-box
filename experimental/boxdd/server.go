@@ -46,6 +46,7 @@ type Daemon struct {
 	platform                daemonPlatform
 	// niko: the services a program added (services.go)
 	services []Service
+	onClose  []func() // niko: Host.OnClose
 }
 
 func newDaemon() (*Daemon, error) {
@@ -321,6 +322,7 @@ func (d *Daemon) Close() {
 		d.closeResetError = d.platform.ResetPlatformOptions()
 	}
 	_ = d.startedService.CloseService()
+	d.closeServices() // niko: services.go
 	d.startedService.Close()
 	_ = d.oomRecorder.Close()
 	if d.platform != nil {

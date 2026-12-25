@@ -303,7 +303,13 @@ func TestPrivateForgetsItsCore(t *testing.T) {
 			t.Fatal(err)
 		}
 		platform.failReset = failReset
+		// an added service saves what it keeps once the core has ended, and the close waits for it
+		closed := false
+		d.OnClose(func() { closed = d.startedService.RunningInstance() == nil })
 		d.Close()
+		if !closed {
+			t.Fatal("the added service was not told of the close, or before the core's end")
+		}
 		d.forgetPrivateCore()
 		if options, err := loadStartOptions("1000"); err != nil || options.WasRunning != failReset || platform.set != failReset {
 			t.Fatalf("the reset fails %v: %+v, a proxy left %v, %v", failReset, options, platform.set, err)

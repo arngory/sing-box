@@ -8,6 +8,7 @@ import (
 	"context"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/sagernet/sing-box/daemon"
 	"github.com/sagernet/sing-box/log"
@@ -91,6 +92,10 @@ type Host interface {
 	// (once its guard let it go on) and each stop. A service that starts the core by itself tells so, in its guard, that
 	// the user stopped or started it since: one more than it had seen is its own start's.
 	Lifecycle() uint64
+	// OnClose has done called when the daemon closes, once the core has ended (a call may be on its way still):
+	// for what a service keeps in memory and saves now and then. The daemon waits for it closeServicesTimeout at the
+	// most, all the services' together (a Windows service has 3 seconds to stop). Called from New.
+	OnClose(done func())
 	// Private: the daemon runs without a service, as the user whose window started it (private.go): it can open no TUN.
 	Private() bool
 }
@@ -220,6 +225,29 @@ func (d *Daemon) UserDirectory(userID string) string {
 }
 
 func (d *Daemon) Lifecycle() uint64 { return d.lifecycleSteps.Load() }
+
+func (d *Daemon) OnClose(done func()) { d.onClose = append(d.onClose, done) }
+
+// closeServicesTimeout is the most a close waits for the added services (Host.OnClose).
+const closeServicesTimeout = time.Second
+
+func (d *Daemon) closeServices() {
+	if len(d.onClose) == 0 {
+		return
+	}
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		for _, done := range d.onClose {
+			done()
+		}
+	}()
+	select {
+	case <-ended:
+	case <-time.After(closeServicesTimeout):
+		d.logger.Error("the added services did not close in time")
+	}
+}
 
 func (d *Daemon) StartService(ctx context.Context, configContent string, systemProxy *SystemProxy, guard func() error) error {
 	identity, err := peerIdentityFromContext(ctx)
