@@ -303,7 +303,7 @@ func TestNekoCDNFrozen(t *testing.T) {
 			started := time.Now()
 			conn, err := client.DialContext(context.Background())
 			if frozen > cdnTries {
-				if err == nil || network.n.Load() != cdnTries || time.Since(started) > 6*time.Second {
+				if err == nil || network.n.Load() != cdnTries || time.Since(started) > 4*time.Second {
 					t.Fatalf("%d connections, %s: %v", network.n.Load(), time.Since(started), err)
 				}
 				started = time.Now()
@@ -320,8 +320,61 @@ func TestNekoCDNFrozen(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close()
-			if err = cdnEchoes(conn, 100<<10); err != nil || network.n.Load() != frozen+1 {
+			if err = cdnEchoes(conn, 100<<10); err != nil || network.n.Load() <= frozen || network.n.Load() > frozen+cdnAtOnce {
 				t.Fatalf("%d connections: %v", network.n.Load(), err)
+			}
+		})
+	}
+}
+
+// A network that freezes a connection after some of the client's packets: the pings find it before the probe is asked
+// for, others are tried beside the silent one soon, and what passed goes on.
+func TestNekoCDNFrozenByPackets(t *testing.T) {
+	for _, packets := range []int{9, 22} {
+		t.Run(strconv.Itoa(packets), func(t *testing.T) {
+			node := newCDNNode(t)
+			var frozen [3]atomic.Bool
+			network := newCDNNetwork(t, node.server.addr, func(dst, src net.Conn, n int32, down bool) {
+				if n > int32(len(frozen)) {
+					cdnPlain(dst, src, n, down)
+					return
+				}
+				if down {
+					buffer := make([]byte, 32<<10)
+					for {
+						read, err := src.Read(buffer)
+						if frozen[n-1].Load() {
+							read = 0
+						}
+						if _, writeErr := dst.Write(buffer[:read]); err != nil || writeErr != nil {
+							return
+						}
+					}
+				}
+				// a frame of HTTP/2 is a packet here
+				_, _ = io.CopyN(dst, src, int64(len(http2.ClientPreface)))
+				header := make([]byte, 9)
+				for range packets {
+					if _, err := io.ReadFull(src, header); err != nil {
+						return
+					}
+					_, _ = dst.Write(header)
+					_, _ = io.CopyN(dst, src, int64(header[0])<<16|int64(header[1])<<8|int64(header[2]))
+				}
+				frozen[n-1].Store(true)
+				_, _ = io.Copy(io.Discard, src)
+			})
+			client := newCDNClient(t, network.addr, func(times *cdnTimes) { times.doubt = 200 * time.Millisecond })
+			started := time.Now()
+			conn := cdnDial(t, client)
+			if took := time.Since(started); took > 1500*time.Millisecond {
+				t.Error("it took ", took)
+			}
+			if err := cdnEchoes(conn, 100<<10); err != nil {
+				t.Fatal(err)
+			}
+			if probes := node.probes.Load(); probes > cdnAtOnce {
+				t.Errorf("%d probes", probes)
 			}
 		})
 	}
@@ -829,7 +882,7 @@ func TestNekoCDNBlip(t *testing.T) {
 	client.Close()
 	down.Store(true)
 	tries.Store(0)
-	if _, err := client.DialContext(context.Background()); err == nil || tries.Load() != cdnTries {
+	if _, err := client.DialContext(context.Background()); err == nil || tries.Load() != cdnShut {
 		t.Fatalf("%d tries: %v", tries.Load(), err)
 	}
 	down.Store(false)
