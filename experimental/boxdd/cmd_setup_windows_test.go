@@ -56,20 +56,35 @@ func TestNekoInstallationFolder(t *testing.T) {
 	require.Equal(t, folderNotEmpty, refusedWith(t, prepareInstallationFolder(folder, false)))
 	require.NoError(t, os.WriteFile(filepath.Join(folder, applicationExecutableName), nil, 0o600))
 	require.NoError(t, prepareInstallationFolder(folder, false))
-	// one that users may write in, where none of them could make it: it is closed
-	open := func(folder string) {
-		require.NoError(t, exec.Command("icacls", folder, "/grant", "*S-1-5-32-545:(OI)(CI)W").Run())
-		require.Error(t, validateNobodyWrites(folder))
+	// one that users may write in
+	icacls := func(arguments ...string) {
+		output, err := exec.Command("icacls", arguments...).CombinedOutput()
+		require.NoError(t, err, string(output))
 	}
-	open(folder)
+	icacls(folder, "/grant", "*S-1-5-32-545:(OI)(CI)W")
+	require.Equal(t, folderReplaceable, refusedWith(t, prepareInstallationFolder(folder, false)))
+	require.NoError(t, validateTreeHasNoReparsePoints(folder))
+	// this administrator's own, as every folder made where UAC is off: taken, and closed
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	require.NoError(t, err)
+	own := func() {
+		icacls(folder, "/remove:g", "*S-1-5-32-545")
+		icacls(folder, "/grant", "*"+user.User.Sid.String()+":(OI)(CI)F")
+		icacls(folder, "/setowner", "*"+user.User.Sid.String())
+		require.Error(t, validateInstallationAncestor(folder, false))
+	}
+	own()
 	require.NoError(t, prepareInstallationFolder(folder, true))
 	require.Error(t, validateNobodyWrites(folder))
 	require.NoError(t, prepareInstallationFolder(folder, false))
 	require.NoError(t, validateNobodyWrites(folder))
 	require.NoError(t, validateInstallationAncestor(folder, false))
-	// and where they could make one beside it: refused
-	open(folder)
-	require.NoError(t, exec.Command("icacls", filepath.Dir(folder), "/grant", "*S-1-5-32-545:(AD)").Run())
+	// users may write in it as well, or could make one beside it: refused
+	own()
+	icacls(folder, "/grant", "*S-1-5-32-545:(OI)(CI)W")
+	require.Equal(t, folderReplaceable, refusedWith(t, prepareInstallationFolder(folder, false)))
+	own()
+	icacls(filepath.Dir(folder), "/grant", "*S-1-5-32-545:(AD)")
 	require.Equal(t, folderReplaceable, refusedWith(t, prepareInstallationFolder(folder, false)))
 }
 

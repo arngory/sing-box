@@ -225,17 +225,28 @@ func createDirectory(path string, descriptor *windows.SECURITY_DESCRIPTOR) error
 }
 
 // validateInstallationFolder refuses a folder that is there and that an ordinary user made or can write in: a library may
-// lie there, or a handle to a file be open. Where only administrators can make a folder (Program Files) one of them made
-// it, as themselves where UAC is off, and it is taken.
+// lie there, or a handle to a file be open. Where UAC is off, what an administrator makes is their own and not the
+// group's: such a folder is taken where none but administrators could make one (Program Files), when it is this
+// administrator's, who installs now, and nobody else's to write in.
 func validateInstallationFolder(path string) error {
-	if validateNobodyWrites(filepath.Dir(path)) == nil {
-		return nil
-	}
 	err := validateInstallationAncestor(path, false)
-	if err != nil {
+	if err == nil {
+		return validateNobodyWrites(path)
+	}
+	token := windows.GetCurrentProcessToken()
+	user, userErr := token.GetTokenUser()
+	if userErr != nil || !token.IsElevated() || validateNobodyWrites(filepath.Dir(path)) != nil {
 		return err
 	}
-	return validateNobodyWrites(path)
+	descriptor, descriptorErr := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if descriptorErr != nil {
+		return err
+	}
+	owner, _, ownerErr := descriptor.Owner()
+	if ownerErr != nil || owner == nil || !owner.Equals(user.User.Sid) {
+		return err
+	}
+	return validateWriters(path, user.User.Sid)
 }
 
 // protectInstallationFolder gives a folder that was taken the access of one made here, where it has another.
@@ -252,6 +263,11 @@ func protectInstallationFolder(path string, check bool) error {
 
 // validateNobodyWrites: an ancestor may let users add files beside the installation, the installation's own folder not.
 func validateNobodyWrites(path string) error {
+	return validateWriters(path, nil)
+}
+
+// validateWriters refuses a folder that anyone but administrators and administrator (nil: nobody more) can change.
+func validateWriters(path string, administrator *windows.SID) error {
 	descriptor, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err
@@ -270,10 +286,14 @@ func validateNobodyWrites(path string) error {
 			return err
 		}
 		if entry.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE ||
-			uint32(entry.Mask)&(windows.FILE_WRITE_DATA|windows.FILE_APPEND_DATA|windows.GENERIC_WRITE|windows.GENERIC_ALL) == 0 {
+			uint32(entry.Mask)&(windows.FILE_WRITE_DATA|windows.FILE_APPEND_DATA|windows.GENERIC_WRITE|windows.GENERIC_ALL|
+				windows.DELETE|windows.WRITE_DAC|windows.WRITE_OWNER|fileDeleteChildAccess) == 0 {
 			continue
 		}
 		principal := (*windows.SID)(unsafe.Pointer(&entry.SidStart))
+		if administrator != nil && principal.Equals(administrator) {
+			continue
+		}
 		// CREATOR OWNER: whoever could make a file here
 		if !trustedAdministrativeUser(principal) && !principal.IsWellKnown(windows.WinCreatorOwnerSid) {
 			return E.New("an unprivileged principal can write in ", path)
