@@ -73,7 +73,14 @@ func TestNekoInstallationFolder(t *testing.T) {
 		icacls(folder, "/setowner", "*"+user.User.Sid.String())
 		require.Error(t, validateInstallationAncestor(folder, false))
 	}
+	control := false
+	defer func(before func() bool) { userAccountControlOff = before }(userAccountControlOff)
+	userAccountControlOff = func() bool { return !control }
 	own()
+	// with UAC on their ordinary programs could have opened it
+	control = true
+	require.Equal(t, folderReplaceable, refusedWith(t, prepareInstallationFolder(folder, false)))
+	control = false
 	require.NoError(t, prepareInstallationFolder(folder, true))
 	require.Error(t, validateNobodyWrites(folder))
 	require.NoError(t, prepareInstallationFolder(folder, false))

@@ -19,6 +19,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/tailscale/go-winio"
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
@@ -225,9 +226,10 @@ func createDirectory(path string, descriptor *windows.SECURITY_DESCRIPTOR) error
 }
 
 // validateInstallationFolder refuses a folder that is there and that an ordinary user made or can write in: a library may
-// lie there, or a handle to a file be open. Where UAC is off, what an administrator makes is their own and not the
-// group's: such a folder is taken where none but administrators could make one (Program Files), when it is this
-// administrator's, who installs now, and nobody else's to write in.
+// lie there, or a handle to a file be open, which keeps its rights whatever access the folder gets. Where UAC is off, what
+// an administrator makes is their own and not the group's, and no program of theirs is an ordinary one: only there such
+// a folder is taken, where none but administrators could make one (Program Files), when it is this administrator's, who
+// installs now, and nobody else's to write in.
 func validateInstallationFolder(path string) error {
 	err := validateInstallationAncestor(path, false)
 	if err == nil {
@@ -235,7 +237,7 @@ func validateInstallationFolder(path string) error {
 	}
 	token := windows.GetCurrentProcessToken()
 	user, userErr := token.GetTokenUser()
-	if userErr != nil || !token.IsElevated() || validateNobodyWrites(filepath.Dir(path)) != nil {
+	if userErr != nil || !token.IsElevated() || !userAccountControlOff() || validateNobodyWrites(filepath.Dir(path)) != nil {
 		return err
 	}
 	descriptor, descriptorErr := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
@@ -249,14 +251,29 @@ func validateInstallationFolder(path string) error {
 	return validateWriters(path, user.User.Sid)
 }
 
+// userAccountControlOff: the token does not say it, one of a service's or a remote sign-in's has no plain twin either. A
+// variable for the test.
+var userAccountControlOff = func() bool {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer key.Close()
+	enabled, _, err := key.GetIntegerValue("EnableLUA")
+	return err == nil && enabled == 0
+}
+
 // protectInstallationFolder gives a folder that was taken the access of one made here, where it has another.
 func protectInstallationFolder(path string, check bool) error {
-	if check || validateInstallationAncestor(path, false) == nil && validateNobodyWrites(path) == nil {
+	if validateInstallationAncestor(path, false) == nil && validateNobodyWrites(path) == nil {
 		return nil
 	}
 	err := validateTreeHasNoReparsePoints(path)
 	if err != nil {
-		return err
+		return &folderError{folderReplaceable, err}
+	}
+	if check {
+		return nil
 	}
 	return applyProtectedTree(path, installationDirectorySecurity, installationFileSecurity)
 }
