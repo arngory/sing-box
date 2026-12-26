@@ -208,7 +208,7 @@ func prepareInstallationFolder(path string, check bool) (err error) {
 	if len(entries) == 0 {
 		return nil
 	}
-	for _, own := range []string{applicationExecutableName, filepath.Join("resources", "daemon", daemonExecutableName), ".previous", ".unfinished"} {
+	for _, own := range []string{applicationExecutableName, filepath.Join("resources", "daemon", daemonExecutableName), ".previous", ".moving", ".unfinished"} {
 		_, statErr := os.Lstat(filepath.Join(path, own))
 		if statErr == nil {
 			return nil

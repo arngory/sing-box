@@ -71,6 +71,16 @@ func secureWindowsInstallation(executablePath string, allowUnsafeInstallation bo
 	if err != nil {
 		return "", err
 	}
+	// niko: the access below says nothing of what was put there before it, nor of a handle opened then: a folder that an
+	// ordinary user made, or can write in, is no installation's. The installer's is made so (prepare-folder)
+	err = validateInstallationAncestor(installationDirectory, false)
+	if err != nil {
+		return "", err
+	}
+	err = validateNobodyWrites(installationDirectory)
+	if err != nil {
+		return "", err
+	}
 	err = validateTreeHasNoReparsePoints(installationDirectory)
 	if err != nil {
 		return "", err
