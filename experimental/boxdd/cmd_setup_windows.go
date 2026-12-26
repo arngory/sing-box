@@ -160,10 +160,15 @@ func prepareInstallationFolder(path string, check bool) (err error) {
 	if err != nil {
 		return &folderError{folderReplaceable, err}
 	}
+	// administrators' as a group: an update is SYSTEM's to install, which knows no one administrator
+	parents, err := windows.SecurityDescriptorFromString("O:BAG:BA")
+	if err != nil {
+		return err
+	}
 	for _, directory := range slices.Backward(missing) {
-		err = os.Mkdir(directory, 0o755)
+		err = createDirectory(directory, parents)
 		if err != nil {
-			return err
+			return E.Cause(err, "create ", directory)
 		}
 		made = append(made, directory)
 	}
@@ -176,17 +181,8 @@ func prepareInstallationFolder(path string, check bool) (err error) {
 	if err != nil {
 		return err
 	}
-	pathPointer, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return err
-	}
 	// the owner is SYSTEM from the start: one who owns a folder may change its access
-	err = winio.RunWithPrivilege(winio.SeRestorePrivilege, func() error {
-		return windows.CreateDirectory(pathPointer, &windows.SecurityAttributes{
-			Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-			SecurityDescriptor: descriptor,
-		})
-	})
+	err = createDirectory(path, descriptor)
 	if err == nil {
 		made = append(made, path)
 		return nil
@@ -194,10 +190,7 @@ func prepareInstallationFolder(path string, check bool) (err error) {
 	if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 		return E.Cause(err, "create ", path)
 	}
-	err = validateInstallationAncestor(path, false)
-	if err == nil {
-		err = validateNobodyWrites(path)
-	}
+	err = validateInstallationFolder(path)
 	if err != nil {
 		return &folderError{folderReplaceable, err}
 	}
@@ -206,15 +199,55 @@ func prepareInstallationFolder(path string, check bool) (err error) {
 		return err
 	}
 	if len(entries) == 0 {
-		return nil
+		return protectInstallationFolder(path, check)
 	}
 	for _, own := range []string{applicationExecutableName, filepath.Join("resources", "daemon", daemonExecutableName), ".previous", ".moving", ".unfinished"} {
 		_, statErr := os.Lstat(filepath.Join(path, own))
 		if statErr == nil {
-			return nil
+			return protectInstallationFolder(path, check)
 		}
 	}
 	return &folderError{folderNotEmpty, E.New("another program's files are in ", path)}
+}
+
+// createDirectory makes a folder with the owner of descriptor, and with its access list, or the inherited one for none.
+func createDirectory(path string, descriptor *windows.SECURITY_DESCRIPTOR) error {
+	pathPointer, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	return winio.RunWithPrivilege(winio.SeRestorePrivilege, func() error {
+		return windows.CreateDirectory(pathPointer, &windows.SecurityAttributes{
+			Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+			SecurityDescriptor: descriptor,
+		})
+	})
+}
+
+// validateInstallationFolder refuses a folder that is there and that an ordinary user made or can write in: a library may
+// lie there, or a handle to a file be open. Where only administrators can make a folder (Program Files) one of them made
+// it, as themselves where UAC is off, and it is taken.
+func validateInstallationFolder(path string) error {
+	if validateNobodyWrites(filepath.Dir(path)) == nil {
+		return nil
+	}
+	err := validateInstallationAncestor(path, false)
+	if err != nil {
+		return err
+	}
+	return validateNobodyWrites(path)
+}
+
+// protectInstallationFolder gives a folder that was taken the access of one made here, where it has another.
+func protectInstallationFolder(path string, check bool) error {
+	if check || validateInstallationAncestor(path, false) == nil && validateNobodyWrites(path) == nil {
+		return nil
+	}
+	err := validateTreeHasNoReparsePoints(path)
+	if err != nil {
+		return err
+	}
+	return applyProtectedTree(path, installationDirectorySecurity, installationFileSecurity)
 }
 
 // validateNobodyWrites: an ancestor may let users add files beside the installation, the installation's own folder not.

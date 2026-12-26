@@ -39,14 +39,37 @@ func TestNekoInstallationFolder(t *testing.T) {
 	require.NoDirExists(t, base)
 	require.NoError(t, prepareInstallationFolder(folder, false))
 	require.NoError(t, validateNobodyWrites(folder))
+	// the parents made on the way are the group's, with the access they inherit
+	descriptor, err := windows.GetNamedSecurityInfo(filepath.Dir(folder), windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	require.NoError(t, err)
+	owner, _, err := descriptor.Owner()
+	require.NoError(t, err)
+	require.True(t, owner.IsWellKnown(windows.WinBuiltinAdministratorsSid), "%s", owner)
+	accessList, _, err := descriptor.DACL()
+	require.NoError(t, err)
+	require.NotNil(t, accessList)
+	require.NotZero(t, accessList.AceCount)
 	// there already: empty, then an installation, then another program's
 	require.NoError(t, prepareInstallationFolder(folder, false))
 	require.NoError(t, os.WriteFile(filepath.Join(folder, "theirs.txt"), nil, 0o600))
 	require.Equal(t, folderNotEmpty, refusedWith(t, prepareInstallationFolder(folder, false)))
 	require.NoError(t, os.WriteFile(filepath.Join(folder, applicationExecutableName), nil, 0o600))
 	require.NoError(t, prepareInstallationFolder(folder, false))
-	// one that users may write in
-	require.NoError(t, exec.Command("icacls", folder, "/grant", "*S-1-5-32-545:(OI)(CI)W").Run())
+	// one that users may write in, where none of them could make it: it is closed
+	open := func(folder string) {
+		require.NoError(t, exec.Command("icacls", folder, "/grant", "*S-1-5-32-545:(OI)(CI)W").Run())
+		require.Error(t, validateNobodyWrites(folder))
+	}
+	open(folder)
+	require.NoError(t, prepareInstallationFolder(folder, true))
+	require.Error(t, validateNobodyWrites(folder))
+	require.NoError(t, prepareInstallationFolder(folder, false))
+	require.NoError(t, validateNobodyWrites(folder))
+	require.NoError(t, validateInstallationAncestor(folder, false))
+	// and where they could make one beside it: refused
+	open(folder)
+	require.NoError(t, exec.Command("icacls", filepath.Dir(folder), "/grant", "*S-1-5-32-545:(AD)").Run())
 	require.Equal(t, folderReplaceable, refusedWith(t, prepareInstallationFolder(folder, false)))
 }
 
